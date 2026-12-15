@@ -2,6 +2,8 @@
 """统计面板：按根1/根2/… 分块展示主干、二级根（参考 SegmentTask2/ui/stats_panel）。"""
 from __future__ import annotations
 
+from plant_phenotype.gui.i18n import set_text, tr
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QWidget,
@@ -32,11 +34,17 @@ class RootPhenotypeStatsPanel(QWidget):
         self._placeholder.setWordWrap(True)
         self._root_layout.addWidget(self._placeholder)
         self._group_boxes: list = []
+        self._result = None
         self._scale_factor = None
         self._scale_unit = "mm"
 
+    def retranslate_data(self) -> None:
+        if self._result is not None:
+            self.set_result(self._result, self._scale_factor, self._scale_unit)
+
     def set_result(self, result, scale_factor=None, scale_unit: str = "mm") -> None:
         """result: PipelineResult 或 None。scale_factor: 像素/实际长度，实际长度 = 像素/scale_factor。"""
+        self._result = result
         for g in self._group_boxes:
             g.setParent(None)
             g.deleteLater()
@@ -46,10 +54,10 @@ class RootPhenotypeStatsPanel(QWidget):
         self._scale_unit = scale_unit or "mm"
 
         if result is None:
-            self._placeholder.setText("未分析")
+            set_text(self._placeholder, "未分析")
             return
         if getattr(result, "error", None):
-            self._placeholder.setText("错误: " + (result.error or "")[:200])
+            self._placeholder.setText(tr("错误: ") + (result.error or "")[:200])
             return
 
         def _fmt(v):
@@ -57,10 +65,10 @@ class RootPhenotypeStatsPanel(QWidget):
                 return f"{(v / self._scale_factor):.4f}"
             return f"{v:.2f}"
 
-        headers = ["层级", "名称", "数量", "总长度", "平均长度", "平均直径"]
+        headers = [tr(label) for label in ("层级", "名称", "数量", "总长度", "平均长度", "平均直径")]
         if self._scale_factor is not None and self._scale_factor > 0:
             u = self._scale_unit
-            headers = ["层级", "名称", "数量", f"总长度({u})", f"平均长度({u})", f"平均直径({u})"]
+            headers = [tr("层级"), tr("名称"), tr("数量"), tr("总长度 {}", u), tr("平均长度 {}", u), tr("平均直径 {}", u)]
 
         roots = getattr(result, "roots", None) or []
         if roots:
@@ -69,7 +77,7 @@ class RootPhenotypeStatsPanel(QWidget):
                 summary_df = root.get("summary_df")
                 if summary_df is None or summary_df.empty:
                     continue
-                g = QGroupBox(f"根{k + 1}")
+                g = QGroupBox(tr("根{}", k + 1))
                 self._root_layout.addWidget(g)
                 self._group_boxes.append(g)
                 ly = QVBoxLayout(g)
@@ -79,7 +87,7 @@ class RootPhenotypeStatsPanel(QWidget):
                 table.setRowCount(len(summary_df))
                 for i, row in summary_df.iterrows():
                     table.setItem(i, 0, QTableWidgetItem(str(int(row.get("level", 0)))))
-                    table.setItem(i, 1, QTableWidgetItem(str(row.get("name", ""))))
+                    table.setItem(i, 1, QTableWidgetItem(tr(str(row.get("name", "")))))
                     table.setItem(i, 2, QTableWidgetItem(str(int(row.get("count", 0)))))
                     table.setItem(i, 3, QTableWidgetItem(_fmt(row.get("total_length", 0))))
                     table.setItem(i, 4, QTableWidgetItem(_fmt(row.get("avg_length", 0))))
@@ -89,10 +97,10 @@ class RootPhenotypeStatsPanel(QWidget):
 
         df = getattr(result, "summary_df", None)
         if df is None or df.empty:
-            self._placeholder.setText("无统计")
+            set_text(self._placeholder, "无统计")
             return
         self._placeholder.setVisible(False)
-        g = QGroupBox("统计")
+        g = QGroupBox(tr("统计"))
         self._root_layout.addWidget(g)
         self._group_boxes.append(g)
         ly = QVBoxLayout(g)
@@ -102,7 +110,7 @@ class RootPhenotypeStatsPanel(QWidget):
         table.setRowCount(len(df))
         for i, row in df.iterrows():
             table.setItem(i, 0, QTableWidgetItem(str(int(row.get("level", 0)))))
-            table.setItem(i, 1, QTableWidgetItem(str(row.get("name", ""))))
+            table.setItem(i, 1, QTableWidgetItem(tr(str(row.get("name", "")))))
             table.setItem(i, 2, QTableWidgetItem(str(int(row.get("count", 0)))))
             table.setItem(i, 3, QTableWidgetItem(_fmt(row.get("total_length", 0))))
             table.setItem(i, 4, QTableWidgetItem(_fmt(row.get("avg_length", 0))))

@@ -8,6 +8,8 @@ from torch.utils.data import Dataset
 
 from plant_phenotype.image_io import DEFAULT_IMAGE_EXTENSIONS, normalize_extensions, load_image_uint8_rgb
 
+__all__ = ["RootSegDataset"]
+
 
 def _imread(path: str, flags: int) -> Optional[np.ndarray]:
     """cv2.imread 不支持非 ASCII 路径，改用 imdecode。"""

@@ -1,4 +1,4 @@
-# SegFormer，编码器 MiT-B2。图像分割可配合 weights/seg_segformer_mit_b2.pth（测试 Dice 0.6747）
+# SegFormer，编码器 MiT-B2。图像分割可配合 workspace/weights/seg_segformer_mit_b2.pth（测试 Dice 0.6747）
 
 experiment_name: root_segformer
 

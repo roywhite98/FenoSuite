@@ -1,6 +1,6 @@
-# 植物根系表型分析软件
+# FenoSuite 植物根系表型分析软件
 
-> 版本 v1.0.0 · PyQt6 桌面应用 · 支持 Windows / macOS / Linux
+> PyQt6 桌面应用 · 支持 Windows / macOS / Linux
 
 基于深度学习（PyTorch）与图算法（NetworkX）的植物根系表型分析一体化工具，集成**数据标注、模型训练、图像分割、根系表型**四大功能模块，适用于植物科研与育种数据处理场景。
 
@@ -24,7 +24,7 @@
 |------|----------|
 | **数据集** | 多数据集统一存放于 `workspace/datasets/`，各页共享当前数据集；导入、配对、标签映射、校验、格式转换与导出 |
 | **数据标注** | 笔刷 / 橡皮 / 油漆桶标注工具，支持切块与还原，自动叠加已有掩码 |
-| **模型训练** | 本地训练与远程服务两种模式，支持 YAML 配置预览编辑与断点续训 |
+| **模型训练** | 本地训练与 SSH 远程训练两种模式，支持 YAML 配置预览编辑与断点续训 |
 | **图像分割** | 单张预览与批量分割，结果自动保存为掩码图像 |
 | **根系表型** | 骨架分析、拓扑统计、主根校正，支持导出 CSV / Excel 与可视化图 |
 | **根系表型beta** | 方向场辅助矢量解析、主侧根父子关系、交汇校正与节点编辑，支持 JSON / CSV / Excel / SVG / PNG |
@@ -38,7 +38,7 @@
 **第 1 步：克隆仓库**
 
 ```bash
-git clone <仓库地址>
+git clone https://github.com/roywhite98/FenoSuite.git
 cd FenoSuite
 ```
 
@@ -75,42 +75,28 @@ python run.py
 
 ## 安装依赖
 
-根据使用场景选择对应的安装方式：
+### 桌面应用
 
-### 场景一：完整安装（GUI + 训练 + 分割 + 根系表型）
-
-```bash
-conda activate plant_phenotype
-pip install -r requirements.txt
-```
-
-如需使用 DINOv3 模型，额外执行：
-
-```bash
-pip install -r requirements-dinov3.txt
-```
-
-### 场景二：仅 GUI 本地使用（不搭建远程服务）
-
-与完整安装相同，使用 `requirements.txt` 即可。Flask 已包含在内，不影响本地运行。
+按快速开始创建 Conda 环境时，`environment.yml` 已自动安装桌面依赖。使用其他 Python 环境时，在仓库根目录执行以下命令。
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 场景三：远程 GPU 服务器训练
+`requirements.txt` 会一并安装 `requirements-server.txt` 中的训练依赖。
 
-**SSH 方式（推荐）**：服务器上**不需要部署项目**，只要有一个装好 PyTorch 的 Python 环境（AutoDL、SeetaCloud 等云 GPU 镜像自带）。其余训练依赖可在界面中勾选「自动安装缺少的依赖」，或手动安装：
+### 可选模型
+
+- **SAM2.1 点提示标注** 默认使用 `workspace/weights/` 内的 `sam2.1_hiera_base_plus.encoder.onnx` 和 `sam2.1_hiera_base_plus.decoder.onnx`。可将 PRMI 微调版放在这里。文件缺失或为空时，程序改用 `~/.cache/plant_phenotype/sam2_onnx/` 中的一对权重，缓存缺失时下载原版。设置 `PLANT_PHENO_SAM2_CACHE` 可优先指定存放两个文件的目录。
+- **DINOv3** 需要在实际运行模型的环境中执行 `pip install transformers`。远程训练时请在服务器上安装。
+- **MobileSAM** 源码已随项目提供。训练前请从 [MobileSAM 项目](https://github.com/ChaoningZhang/MobileSAM) 下载 `mobile_sam.pt`，放入 `workspace/weights/`。使用其他路径时，请修改 `plant_phenotype/resources/configs/mobile_sam.yaml` 中的 `model.checkpoint`。
+
+### 远程 GPU 服务器训练
+
+通过 SSH 训练时，服务器上**不需要部署项目**，只要有一个装好 PyTorch 的 Python 环境（AutoDL、SeetaCloud 等云 GPU 镜像自带）。其余训练依赖可在界面中勾选「自动安装缺少的依赖」，或手动安装：
 
 ```bash
 pip install numpy opencv-python-headless Pillow PyYAML albumentations segmentation-models-pytorch timm tqdm matplotlib seaborn
-```
-
-**HTTP 服务方式（可选）**：需要在服务器上常驻 Flask 服务。无需拷贝整个项目，在本机导出最小服务包后上传、解压即可：
-
-```bash
-python -m plant_phenotype.training.bundle --server -o fenosuite_server.zip   # 本机执行
-pip install -r requirements-server.txt && python run_server.py              # 服务器上解压后执行
 ```
 
 > **GPU 安装提示**：默认 pip 安装的 PyTorch 为 CPU 版。如需 GPU 加速，请参考[快速开始第 4 步](#快速开始)替换为对应 CUDA 版本。可通过以下命令诊断 CUDA 是否可用：
@@ -122,13 +108,15 @@ pip install -r requirements-server.txt && python run_server.py              # �
 
 ## 使用说明
 
+首次启动默认显示英文。点击右上角的 **English** 可切换为 **中文**，下次启动会沿用上次选择。
+
 ### 数据集
 
-1. 在「数据集」页点击「导入...」选择外部目录（同目录 `xxx.png` + `xxx_mask.png`，或 `images/` + `masks/`），确认配对与像素值映射后复制到软件数据目录；也可「新建」空数据集再添加图像。
+1. 在「数据集」页点击「导入」选择外部目录（同目录 `xxx.png` + `xxx_mask.png`，或 `images/` + `masks/`），确认配对与像素值映射后复制到软件数据目录；也可「新建」空数据集再添加图像。
 2. 在列表中选中的数据集即为当前数据集，标注、训练、分割、根系表型页右侧的「数据集」面板同步切换。
 3. 右侧「标签」「校验」「转换/导出」分别用于类别管理、问题检查和格式转换。
 
-多类别/实例数据会受到保护，不会被当前的二值标注和训练功能覆盖。存储规范与限制见 [docs/datasets.md](docs/datasets.md)。
+多类别/实例数据会受到保护，不会被当前的二值标注和训练功能覆盖。
 
 ### 数据标注
 
@@ -149,22 +137,16 @@ pip install -r requirements-server.txt && python run_server.py              # �
 **本地训练：**
 
 1. 选择 YAML 配置文件（可点击「预览」在线编辑）。
-2. 「数据来源」留空即使用当前数据集（只用已标注样本）；点「浏览...」选择目录则使用该自定义目录（包含图像与对应 `*_mask.png`）。
+2. 「数据来源」留空即使用当前数据集（只用已标注样本）；点「浏览」选择目录则使用该自定义目录（包含图像与对应 `*_mask.png`）。
 3. 选择模型保存目录，可选「继续训练」指定已有 `.pth` 权重。
 4. 点击「开始训练」，日志实时滚动显示，训练完成后显示 Dice 分数摘要。
 
-**SSH 远程训练（推荐）：**
+**SSH 远程训练**
 
 1. 在「模型训练」Tab 选择「SSH 远程」，在「连接」中直接粘贴登录指令（如 `ssh -p 2222 root@192.168.1.100`），或只填服务器 IP（默认端口 22、用户 root），然后填写密码或选择私钥。
 2. 「远端 Python」填写装好 PyTorch 的解释器（默认 `python`）；「远端目录」建议放在数据盘，如 `/root/autodl-tmp/fenosuite`。
 3. 点「测试连接」检查远端 Python、PyTorch、GPU 与依赖；点「开始训练」后，最小训练代码（约 30 个文件）、数据与配置自动上传，日志实时回传，结束后 `best_model.pth` 等产物下载到本地「保存目录」。
 4. 远端训练在后台运行，网络断开不会中断；点「停止」会终止远端训练进程。
-
-**HTTP 远程服务：**
-
-1. 在远程机器上启动服务：`python run_server.py`（确保防火墙放行 8765 端口）。
-2. 在「模型训练」Tab 选择「HTTP 服务」，填写服务地址 `http://<远程IP>:8765`。
-3. 选择配置文件与数据目录，点击「开始训练」，数据自动打包上传。
 
 ### 图像分割
 
@@ -172,7 +154,7 @@ pip install -r requirements-server.txt && python run_server.py              # �
 > 📷 *截图示意：模型权重路径 + 单张预览画布（含文件名序号标签）+ 批量分割输出目录*
 
 1. 选择模型权重文件（`.pth`）与配置文件（YAML）。
-2. **单张预览**：选择图像目录，使用上/下翻页预览分割效果，状态栏显示 `文件名 [当前/总数]`。
+2. **单张预览**：选择图像目录，使用左右方向键切换图像，预览区显示 `文件名 · 当前 / 总数`。
 3. **批量分割**：图像来源选当前数据集或自定义目录，点击「开始分割」，完成后显示成功/失败数量统计。
 4. **结果入库**（可选）：写回当前数据集（只填充未标注样本，状态为「预测/候选」，不覆盖人工标注），或另存为新数据集供复核。
 
@@ -193,11 +175,11 @@ pip install -r requirements-server.txt && python run_server.py              # �
 
 1. 打开独立的「根系表型beta」页，点击「选择掩码」载入二值根系掩码（推荐无损 PNG，非零像素为前景）；可另选同尺寸原图作底图。
 2. 在「点选待分析根系」模式下点击根内任意位置，再点击「开始解析」。系统仅解析选中的根系，先连接短断口、清理毛刺，再识别主根与侧根；连接距离和去毛刺长度可调整。
-3. 画布按根 ID 着色，右侧根树显示父子关系。对待确认交汇选择接续、分叉或穿越解释，核对画布端口预览后点击「确认该解释」。
+3. 画布按根 ID 着色，右侧根树显示父子关系。对待确认交汇选择接续、分叉或穿越解释，核对画布端口预览后点击「确认选择」。
 4. 「编辑节点」支持拖动节点；右侧可修改直径和父根附着、解除附着、确认或删除根。操作支持撤销与重做。
 5. 「保存 JSON」保留几何、父子关系和校正结果，可用「打开文档」继续；CSV/XLSX 输出测量表，SVG/PNG 输出图像。标定输入单位是 mm/px。
 
-主根为红色、一级侧根为蓝色、更高级侧根为紫色，并显示对应名称。根级次以主根为 0、直接侧根为 1，依次递增；主根由长度、粗细和走向连续性自动推断，真实穿越、粘连及闭环可局部校正。直径是掩码距离变换估计，补接处和交汇处不可靠的直径记为缺失。详见 [beta 使用说明](docs/root-beta.md) 和 [架构设计](docs/ROOT_VECTOR_ARCHITECTURE.md)。
+主根为红色、一级侧根为蓝色、更高级侧根为紫色，并显示对应名称。根级次以主根为 0、直接侧根为 1，依次递增；主根由长度、粗细和走向连续性自动推断，真实穿越、粘连及闭环可局部校正。直径是掩码距离变换估计，补接处和交汇处不可靠的直径记为缺失。
 
 ## 项目结构
 
@@ -207,23 +189,23 @@ FenoSuite/
 ├── pyproject.toml
 ├── requirements*.txt
 ├── plant_phenotype/            # 根目录下的应用包
-│   ├── app/                    # 任务平台、当前数据集服务和内置插件
+│   ├── app/                    # 任务平台、数据集服务和内置插件页面
 │   ├── datasets/               # 数据集存储、配对、导入、校验与转换
-│   ├── gui/                    # 功能页面和控件
+│   ├── gui/                    # 主窗口、画布和共享控件
 │   ├── annotation/             # 标注、SAM 和切块
-│   ├── training/               # 训练逻辑和数据集
+│   ├── training/               # 训练、数据加载和 SSH 远程训练
 │   ├── segmentation/           # 图像分割推理
 │   ├── models/                 # 共享模型
 │   ├── root_phenotype/         # 根系表型分析
-│   ├── server/                 # 远程训练服务
+│   ├── vendor/                 # 随项目提供的第三方源码
 │   └── resources/              # 默认配置和应用图标
 ├── tests/                      # 自动化测试
 ├── scripts/                    # CUDA 与依赖检查
-├── docs/                       # 软件文档
-├── workspace/                  # 本地数据（datasets/ 数据集）和训练结果
-├── run.py
-└── run_server.py
+├── workspace/                  # 本地数据、模型权重、训练和分析结果
+└── run.py
 ```
+
+`workspace/` 只在 Git 中保留占位文件。各子目录按需创建。旧版配置中的 `weights/` 和 `outputs/` 路径请分别改为 `workspace/weights/` 和 `workspace/outputs/`。
 
 ## 常见问题 FAQ
 
@@ -263,14 +245,6 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
 **Q3：远程训练连接失败（Connection refused / Timeout）怎么办？**
 
 SSH 方式：先在终端用同样的 `ssh -p <端口> <用户>@<主机>` 确认能登录；提示「未安装 PyTorch」时，把「远端 Python」改为实际环境的解释器路径（可在服务器上执行 `which python` 查看）。
-
-HTTP 服务方式按以下步骤逐一排查：
-
-1. 确认远程机器已启动服务：`python run_server.py`，终端应显示 `Running on http://0.0.0.0:8765`。
-2. 确认防火墙已放行 8765 端口（Linux：`sudo ufw allow 8765`；Windows：在防火墙入站规则中添加）。
-3. 确认服务地址填写正确，格式为 `http://<远程IP>:8765`（不要遗漏 `http://`）。
-4. 如果远程与本机是同一台机器，地址填 `http://localhost:8765`。
-5. 可用 `curl http://<远程IP>:8765` 测试连通性。
 
 ---
 
@@ -323,8 +297,8 @@ python run.py
 ### 开发环境搭建
 
 ```bash
-git clone <仓库地址>
-cd plant_phenotype
+git clone https://github.com/roywhite98/FenoSuite.git
+cd FenoSuite
 conda env create -f environment.yml
 conda activate plant_phenotype
 pip install -e .
@@ -339,8 +313,8 @@ pip install -e .
 
 ### 目录约定
 
-- GUI 相关代码放在 `plant_phenotype/gui/`
+- 功能页面和工具放在 `plant_phenotype/app/plugins/` 的对应插件中，主窗口和共享控件放在 `plant_phenotype/gui/`
 - 算法核心代码放在对应模块的 `core/` 子目录
-- 新增功能请同步在 `test/` 目录添加对应测试
+- 新增功能请同步在 `tests/` 目录添加对应测试
 
 如有问题，欢迎通过 Issue 反馈。

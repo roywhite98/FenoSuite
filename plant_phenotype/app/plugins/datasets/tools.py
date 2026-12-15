@@ -205,7 +205,8 @@ class AddImagesTool:
     def run(self, inputs: dict, context: DataContext, reporter, cancel: CancelToken) -> ToolResult:
         ds = _store(inputs).load(inputs["dataset_id"])
         added = importer.add_images(ds, [Path(f) for f in inputs["files"]], _progress(reporter), cancel.is_cancelled)
-        return ToolResult(status="success", message=f"已添加 {len(added)} 张图像", metrics={"dataset_id": ds.id})
+        return ToolResult(status="success", message=f"已添加 {len(added)} 张图像",
+                          metrics={"dataset_id": ds.id, "added": len(added)})
 
 
 class ImportPredictionsTool:

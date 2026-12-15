@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from plant_phenotype.gui.i18n import set_text, tr
+
 from PyQt6.QtCore import QEvent, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QPixmap
 from PyQt6.QtWidgets import (
@@ -33,7 +35,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSlider,
     QSpinBox,
-    QSizePolicy,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -116,6 +117,11 @@ class DatasetsTab(QWidget):
         bottom = QHBoxLayout()
         self._status = QLabel("")
         self._status.setProperty("mdRole", "status")
+        self._status.hide()
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.setInterval(4000)
+        self._status_timer.timeout.connect(self._status.hide)
         bottom.addWidget(self._status, 1)
         self._progress = QProgressBar()
         self._progress.setMaximumWidth(260)
@@ -147,13 +153,15 @@ class DatasetsTab(QWidget):
         w = QWidget()
         ly = QVBoxLayout(w)
         ly.setContentsMargins(0, 0, 0, 0)
-        ly.addWidget(QLabel("数据集（选中即设为当前，各功能页共享）"))
+        title = QLabel("数据集")
+        title.setToolTip(str(self._service.root))
+        ly.addWidget(title)
         self._ds_list = QListWidget()
         self._ds_list.currentItemChanged.connect(self._on_ds_selected)
         ly.addWidget(self._ds_list, 1)
         grid = QGridLayout()
         grid.addWidget(self._btn("新建", self._new_dataset), 0, 0)
-        grid.addWidget(self._btn("导入...", self._import_dataset, "从外部目录导入原图与掩码（复制到软件数据目录）"), 0, 1)
+        grid.addWidget(self._btn("导入", self._import_dataset, "复制原图与掩码至数据目录"), 0, 1)
         grid.addWidget(self._btn("重命名", self._rename_dataset, "只改显示名称，数据集 ID 与文件关联不变"), 1, 0)
         grid.addWidget(self._btn("复制", self._copy_dataset), 1, 1)
         grid.addWidget(self._btn("删除", self._delete_dataset), 2, 0)
@@ -163,16 +171,8 @@ class DatasetsTab(QWidget):
         self._legacy_label.setWordWrap(True)
         self._legacy_label.setProperty("mdRole", "caption")
         ly.addWidget(self._legacy_label)
-        self._legacy_btn = self._btn("导入旧数据目录...", self._import_legacy)
+        self._legacy_btn = self._btn("导入旧数据目录", self._import_legacy)
         ly.addWidget(self._legacy_btn)
-        root_lbl = QLabel(f"数据目录: {self._service.root}")
-        root_lbl.setWordWrap(True)
-        root_lbl.setToolTip(str(self._service.root))
-        # 长路径没有空格无法换行，忽略其宽度提示以免撑宽整列
-        root_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        root_lbl.setProperty("mdRole", "caption")
-        root_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        ly.addWidget(root_lbl)
         return w
 
     def _build_sample_column(self) -> QWidget:
@@ -192,7 +192,7 @@ class DatasetsTab(QWidget):
         self._split_filter.currentIndexChanged.connect(self._fill_samples)
         row.addWidget(self._split_filter)
         self._search = QLineEdit()
-        self._search.setPlaceholderText("按文件名搜索")
+        self._search.setPlaceholderText("搜索文件名")
         self._search.textChanged.connect(self._fill_samples)
         row.addWidget(self._search, 1)
         ly.addLayout(row)
@@ -213,17 +213,17 @@ class DatasetsTab(QWidget):
         self._table.itemSelectionChanged.connect(self._on_sample_selected)
         ly.addWidget(self._table, 1)
         grid = QGridLayout()
-        grid.addWidget(self._btn("添加图像...", self._add_images), 0, 0)
-        grid.addWidget(self._btn("指定掩码...", self._assign_mask, "为选中样本手动指定掩码文件（按数据集映射转换）"), 0, 1)
-        grid.addWidget(self._btn("批量配对...", self._pair_masks, "按命名规则把外部掩码目录配对到样本"), 0, 2)
+        grid.addWidget(self._btn("添加图像", self._add_images), 0, 0)
+        grid.addWidget(self._btn("指定掩码", self._assign_mask, "按当前映射导入掩码"), 0, 1)
+        grid.addWidget(self._btn("批量配对", self._pair_masks, "按命名规则把外部掩码目录配对到样本"), 0, 2)
         grid.addWidget(self._btn("解除配对", self._unpair, "删除选中样本的掩码，原图保留"), 1, 0)
         grid.addWidget(self._btn("标为已标注", lambda: self._set_status("annotated"),
                                  "预测/候选结果复核后标为已标注，才会参与训练"), 1, 1)
         grid.addWidget(self._btn("删除样本", self._delete_samples), 1, 2)
-        grid.addWidget(self._btn("设置划分...", self._assign_split,
+        grid.addWidget(self._btn("设置划分", self._assign_split,
                                  "把选中样本移到训练集 / 验证集 / 测试集，或移回未划分"), 2, 0)
-        grid.addWidget(self._btn("随机划分...", self._random_split,
-                                 "按比例随机划分 train / val / test（可复现）"), 2, 1)
+        grid.addWidget(self._btn("随机划分", self._random_split,
+                                 "按比例划分样本"), 2, 1)
         ly.addLayout(grid)
         return w
 
@@ -287,7 +287,7 @@ class DatasetsTab(QWidget):
         self._canvas = PreviewCanvasView()
         self._canvas.setMinimumSize(300, 240)
         ly.addWidget(self._canvas, 1)
-        self._preview_info = QLabel("选择样本查看原图与掩码叠加；滚轮缩放，中键拖动")
+        self._preview_info = QLabel()
         self._preview_info.setProperty("mdRole", "caption")
         ly.addWidget(self._preview_info)
         self._preview_cache: tuple[str, np.ndarray, np.ndarray | None] | None = None
@@ -296,10 +296,6 @@ class DatasetsTab(QWidget):
     def _build_labels_page(self) -> QWidget:
         w = QWidget()
         ly = QVBoxLayout(w)
-        tip = QLabel("类别编号即语义掩码中的像素值；名称和颜色只影响显示，修改后各功能页同步。")
-        tip.setWordWrap(True)
-        tip.setProperty("mdRole", "caption")
-        ly.addWidget(tip)
         self._class_table = QTableWidget(0, 5)
         self._class_table.setHorizontalHeaderLabels(("编号", "名称", "颜色", "样本数", "像素数"))
         self._class_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -311,7 +307,7 @@ class DatasetsTab(QWidget):
         grid.addWidget(self._btn("新增类别", self._add_class), 0, 0)
         grid.addWidget(self._btn("重命名", self._rename_class), 0, 1)
         grid.addWidget(self._btn("改颜色", self._recolor_class), 0, 2)
-        grid.addWidget(self._btn("合并到...", self._merge_classes, "把选中类别合并到另一类别，先预览影响范围"), 1, 0)
+        grid.addWidget(self._btn("合并类别", self._merge_classes, "把选中类别合并到另一类别，先预览影响范围"), 1, 0)
         grid.addWidget(self._btn("删除类别", self._delete_class, "仅能删除未被使用的类别"), 1, 1)
         grid.addWidget(self._btn("统计用量", self._compute_usage), 1, 2)
         ly.addLayout(grid)
@@ -319,7 +315,7 @@ class DatasetsTab(QWidget):
         self._mapping_label.setWordWrap(True)
         self._mapping_label.setProperty("mdRole", "caption")
         ly.addWidget(self._mapping_label)
-        ly.addWidget(self._btn("编辑像素值 / 颜色映射...", self._edit_mapping,
+        ly.addWidget(self._btn("编辑类别映射", self._edit_mapping,
                                "指定掩码、批量配对时，外部像素值/颜色按此映射到类别"))
         return w
 
@@ -328,12 +324,12 @@ class DatasetsTab(QWidget):
         ly = QVBoxLayout(w)
         row = QHBoxLayout()
         row.addWidget(self._btn("运行校验", self._run_validation))
-        self._check_pixels = QCheckBox("检查掩码像素标签（较慢）")
+        self._check_pixels = QCheckBox("检查掩码标签")
         self._check_pixels.setChecked(True)
         row.addWidget(self._check_pixels)
         row.addStretch(1)
         ly.addLayout(row)
-        self._issue_summary = QLabel("检查缺失文件、重复配对、尺寸不一致和未知标签；双击问题定位到样本。")
+        self._issue_summary = QLabel()
         self._issue_summary.setWordWrap(True)
         self._issue_summary.setProperty("mdRole", "caption")
         ly.addWidget(self._issue_summary)
@@ -350,9 +346,10 @@ class DatasetsTab(QWidget):
     def _build_convert_page(self) -> QWidget:
         w = QWidget()
         ly = QVBoxLayout(w)
-        conv = QGroupBox("转换为新数据集（保留源数据与转换记录）")
+        conv = QGroupBox("转换为新数据集")
         form = QFormLayout(conv)
         self._conv_kind = QComboBox()
+        self._conv_kind.setProperty("dataItems", True)
         self._conv_kind.currentIndexChanged.connect(self._on_conv_kind_changed)
         form.addRow("转换类型:", self._conv_kind)
         self._conv_name = QLineEdit()
@@ -386,10 +383,10 @@ class DatasetsTab(QWidget):
         form2.addRow("掩码后缀:", self._exp_suffix)
         self._exp_only = QCheckBox("仅导出有掩码的样本")
         form2.addRow(self._exp_only)
-        self._exp_keep_splits = QCheckBox("保留划分（已划分样本写到 train/、val/、test/ 子目录）")
+        self._exp_keep_splits = QCheckBox("保留划分")
         self._exp_keep_splits.setChecked(True)
         form2.addRow(self._exp_keep_splits)
-        form2.addRow(self._btn("导出...", self._run_export))
+        form2.addRow(self._btn("导出", self._run_export))
         ly.addWidget(exp)
 
         ly.addWidget(QLabel("最近任务报告:"))
@@ -399,15 +396,53 @@ class DatasetsTab(QWidget):
         return w
 
     # ======================= 数据集列表 =======================
+    def _dataset_label(self, s) -> str:
+        task = tr(TASK_TYPE_LABELS.get(s.task_type, s.task_type))
+        text = tr("{}\n{} · {} 张 · 已标注 {}", s.name, task, s.n_samples, s.n_annotated)
+        if s.has_splits:
+            text += "\n" + s.split_text(tr)
+        return ("★ " if s.id == self._service.current_id else "") + text
+
+    def retranslate_data(self) -> None:
+        for row in range(self._ds_list.count()):
+            item = self._ds_list.item(row)
+            item.setText(self._dataset_label(item.data(Qt.ItemDataRole.UserRole + 1)))
+        if self._ds is None:
+            return
+        samples = {s.id: s for s in self._ds.samples}
+        issues = self._issue_samples()
+        for row in range(self._table.rowCount()):
+            name = self._table.item(row, 0)
+            s = samples.get(name.data(Qt.ItemDataRole.UserRole))
+            if s is None:
+                continue
+            name.setToolTip(tr("{}\n来源: {}", s.id, s.source or ""))
+            if not s.mask and s.instances:
+                self._table.item(row, 1).setText(tr("{} 个实例", len(s.instances)))
+            self._table.item(row, 2).setToolTip(tr(split_label(s.split)))
+            self._table.item(row, 3).setText(self._status_text(s, issues))
+        for row, issue in enumerate(self._issues):
+            self._issue_table.item(row, 0).setText(tr("错误" if issue["severity"] == "error" else "警告"))
+            self._issue_table.item(row, 1).setText(tr(ISSUE_LABELS.get(issue["kind"], issue["kind"])))
+        for row in range(len(self._ds.meta.classes), self._class_table.rowCount()):
+            self._class_table.item(row, 1).setText(tr("⚠ 未定义"))
+        for i in range(self._conv_kind.count()):
+            self._conv_kind.setItemText(i, tr(CONVERSIONS[self._conv_kind.itemData(i)]))
+        self._update_mapping_label()
+        if self._preview_cache is not None:
+            self._refresh_preview()
+
+    @staticmethod
+    def _status_text(sample, issues) -> str:
+        return tr(STATUS_LABELS.get(sample.status, sample.status)) + (" ⚠" if sample.id in issues else "")
+
     def _reload_dataset_list(self) -> None:
         current = self._service.current_id
         self._ds_list.blockSignals(True)
         self._ds_list.clear()
         for s in self._service.store.list_summaries():
-            text = f"{s.name}\n{TASK_TYPE_LABELS.get(s.task_type, s.task_type)} · {s.n_samples} 张 · 已标注 {s.n_annotated}"
-            if s.has_splits:
-                text += "\n" + s.split_text()
-            item = QListWidgetItem(("★ " if s.id == current else "") + text)
+            item = QListWidgetItem(self._dataset_label(s))
+            item.setData(Qt.ItemDataRole.UserRole + 1, s)
             item.setData(Qt.ItemDataRole.UserRole, s.id)
             item.setToolTip(f"ID: {s.id}\n{s.path}")
             if s.id == current:
@@ -419,10 +454,8 @@ class DatasetsTab(QWidget):
                 self._ds_list.setCurrentItem(item)
         self._ds_list.blockSignals(False)
         legacy = self._service.store.find_legacy_dirs()
-        self._legacy_label.setText(
-            f"数据目录下有 {len(legacy)} 个未登记的旧数据目录（{', '.join(p.name for p in legacy[:3])}"
-            f"{'…' if len(legacy) > 3 else ''}），可导入为数据集。" if legacy else ""
-        )
+        set_text(self._legacy_label, "待导入目录 {} 个" if legacy else "", len(legacy))
+        self._legacy_label.setVisible(bool(legacy))
         self._legacy_btn.setVisible(bool(legacy))
         self._load_current()
 
@@ -431,7 +464,12 @@ class DatasetsTab(QWidget):
             self._ds = self._service.current()
         except Exception as e:
             self._ds = None
-            self._status.setText(f"加载数据集失败: {e}")
+            self._status_timer.stop()
+            set_text(self._status, "加载数据集失败: {}", e)
+            self._status.show()
+        else:
+            if self._task_id is None and not self._status_timer.isActive():
+                self._status.hide()
         self._usage = None
         self._issues = []
         self._issue_table.setRowCount(0)
@@ -470,7 +508,7 @@ class DatasetsTab(QWidget):
 
     def _require_ds(self) -> Dataset | None:
         if self._ds is None:
-            QMessageBox.information(self, "数据集", "请先选择或新建一个数据集。")
+            QMessageBox.information(self, tr("数据集"), tr("请先选择或新建一个数据集。"))
         return self._ds
 
     def _new_dataset(self) -> None:
@@ -481,7 +519,7 @@ class DatasetsTab(QWidget):
         try:
             ds = self._service.store.create(name, task_type=task_type, classes=classes)
         except DatasetError as e:
-            QMessageBox.warning(self, "新建数据集", str(e))
+            QMessageBox.warning(self, tr("新建数据集"), str(e))
             return
         self._service.set_current(ds.id)
         self._notify(ds.id)
@@ -497,7 +535,7 @@ class DatasetsTab(QWidget):
         if not legacy:
             return
         names = [p.name for p in legacy]
-        name, ok = QInputDialog.getItem(self, "导入旧数据目录", "选择目录（可在导入对话框中改为其子目录）:", names, 0, False)
+        name, ok = QInputDialog.getItem(self, tr("导入旧数据目录"), tr("选择目录:"), names, 0, False)
         if ok and name:
             self._import_dataset(str(legacy[names.index(name)]))
 
@@ -505,13 +543,13 @@ class DatasetsTab(QWidget):
         ds = self._require_ds()
         if ds is None:
             return
-        name, ok = QInputDialog.getText(self, "重命名数据集", "新名称:", text=ds.name)
+        name, ok = QInputDialog.getText(self, tr("重命名数据集"), tr("新名称:"), text=ds.name)
         if not ok or not name.strip() or name.strip() == ds.name:
             return
         try:
             self._service.store.rename(ds.id, name)
         except DatasetError as e:
-            QMessageBox.warning(self, "重命名", str(e))
+            QMessageBox.warning(self, tr("重命名"), str(e))
             return
         self._notify(ds.id)
 
@@ -519,14 +557,14 @@ class DatasetsTab(QWidget):
         ds = self._require_ds()
         if ds is None:
             return
-        name, ok = QInputDialog.getText(self, "复制数据集", "副本名称:", text=f"{ds.name} 副本")
+        name, ok = QInputDialog.getText(self, tr("复制数据集"), tr("副本名称:"), text=tr("{} 副本", ds.name))
         if not ok or not name.strip():
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             cp = self._service.store.copy(ds.id, name)
         except Exception as e:
-            QMessageBox.warning(self, "复制", str(e))
+            QMessageBox.warning(self, tr("复制"), str(e))
             return
         finally:
             QApplication.restoreOverrideCursor()
@@ -538,8 +576,8 @@ class DatasetsTab(QWidget):
         if ds is None:
             return
         reply = QMessageBox.question(
-            self, "删除数据集",
-            f"确定删除数据集「{ds.name}」吗？\n将从磁盘删除 {len(ds.samples)} 个样本的原图、掩码与报告，无法恢复。\n{ds.path}",
+            self, tr("删除数据集"),
+            tr("确定删除数据集「{}」吗？\n将从磁盘删除 {} 个样本的原图、掩码与报告，无法恢复。\n{}", ds.name, len(ds.samples), ds.path),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -547,7 +585,7 @@ class DatasetsTab(QWidget):
         try:
             self._service.store.delete(ds.id)
         except Exception as e:
-            QMessageBox.warning(self, "删除", str(e))
+            QMessageBox.warning(self, tr("删除"), str(e))
             return
         self._service.set_current(None)
         self._notify(None)
@@ -589,16 +627,16 @@ class DatasetsTab(QWidget):
             for r, s in enumerate(rows):
                 name = _ro_item(s.image_name)
                 name.setData(Qt.ItemDataRole.UserRole, s.id)
-                name.setToolTip(f"{s.id}\n来源: {s.source or ''}")
+                name.setToolTip(tr("{}\n来源: {}", s.id, s.source or ''))
                 self._table.setItem(r, 0, name)
-                mask_text = s.mask.rsplit("/", 1)[-1] if s.mask else (f"{len(s.instances)} 个实例" if s.instances else "—")
+                mask_text = s.mask.rsplit("/", 1)[-1] if s.mask else (tr("{} 个实例", len(s.instances)) if s.instances else "—")
                 self._table.setItem(r, 1, _ro_item(mask_text))
                 sp = _ro_item(s.split or "—")
-                sp.setToolTip(split_label(s.split))
+                sp.setToolTip(tr(split_label(s.split)))
                 if s.split:
                     sp.setForeground(_SPLIT_COLORS[s.split])
                 self._table.setItem(r, 2, sp)
-                st = _ro_item(STATUS_LABELS.get(s.status, s.status) + (" ⚠" if s.id in issues else ""))
+                st = _ro_item(self._status_text(s, issues))
                 st.setForeground(STATUS_COLORS.get(s.status, QColor(0, 0, 0)))
                 self._table.setItem(r, 3, st)
                 self._table.setItem(r, 4, _ro_item(f"{s.width}×{s.height}" if s.width else ""))
@@ -638,7 +676,7 @@ class DatasetsTab(QWidget):
         if ds is None:
             return
         exts = " ".join(f"*{e}" for e in DEFAULT_IMAGE_EXTENSIONS)
-        files, _ = QFileDialog.getOpenFileNames(self, "选择要添加的图像", str(Path.home()), f"图像 ({exts})")
+        files, _ = QFileDialog.getOpenFileNames(self, tr("选择要添加的图像"), str(Path.home()), tr("图像 ({})", exts))
         if files:
             self._start_task("datasets.add_images", {"dataset_id": ds.id, "files": files}, "add_images")
 
@@ -646,35 +684,38 @@ class DatasetsTab(QWidget):
         ds = self._require_ds()
         samples = self._selected_samples()
         if ds is None or len(samples) != 1:
-            QMessageBox.information(self, "指定掩码", "请选中一个样本。")
+            QMessageBox.information(self, tr("指定掩码"), tr("请选中一个样本。"))
             return
         if ds.meta.task_type != "semantic":
-            QMessageBox.information(self, "指定掩码", "实例数据集不支持指定单张语义掩码。")
+            QMessageBox.information(self, tr("指定掩码"), tr("实例数据集不支持指定单张语义掩码。"))
             return
         sample = samples[0]
-        path, _ = QFileDialog.getOpenFileName(self, f"为 {sample.image_name} 指定掩码", str(Path.home()),
-                                              "掩码 (*.png *.tif *.tiff *.bmp);;All (*)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("为 {} 指定掩码", sample.image_name), str(Path.home()),
+                                              tr("掩码 (*.png *.tif *.tiff *.bmp);;All (*)"))
         if not path:
             return
         if sample.has_annotation and QMessageBox.question(
-            self, "指定掩码", "该样本已有掩码，确定替换吗？"
+            self, tr("指定掩码"), tr("该样本已有掩码，确定替换吗？")
         ) != QMessageBox.StandardButton.Yes:
             return
         try:
             unknown = ds.assign_mask_file(sample, path)
         except Exception as e:
-            QMessageBox.warning(self, "指定掩码", f"读取掩码失败: {e}")
+            QMessageBox.warning(self, tr("指定掩码"), tr("读取掩码失败: {}", e))
             return
         if unknown:
             QMessageBox.warning(
-                self, "指定掩码",
-                f"掩码含数据集映射未覆盖的值 {sorted(unknown)}，未写入。\n请在「标签」页编辑像素值/颜色映射后重试。",
+                self, tr("指定掩码"),
+                tr("掩码含数据集映射未覆盖的值 {}，未写入。\n请在「标签」页编辑像素值/颜色映射后重试。", sorted(unknown)),
             )
             return
         try:
             w, h = mask_io.read_image_size(path)
             if sample.width and (w, h) != (sample.width, sample.height):
-                QMessageBox.warning(self, "指定掩码", f"注意：掩码尺寸 {w}×{h} 与原图 {sample.width}×{sample.height} 不一致。")
+                QMessageBox.warning(
+                    self, tr("指定掩码"),
+                    tr("注意：掩码尺寸 {}×{} 与原图 {}×{} 不一致。", w, h, sample.width, sample.height),
+                )
         except Exception:
             pass
         ds.add_history("assign_mask", f"{sample.id} <- {path}")
@@ -686,7 +727,7 @@ class DatasetsTab(QWidget):
         if ds is None:
             return
         if ds.meta.task_type != "semantic":
-            QMessageBox.information(self, "批量配对", "实例数据集不支持批量配对语义掩码。")
+            QMessageBox.information(self, tr("批量配对"), tr("实例数据集不支持批量配对语义掩码。"))
             return
         dlg = PairMasksDialog(ds, self)
         if dlg.exec() == PairMasksDialog.DialogCode.Accepted:
@@ -696,9 +737,9 @@ class DatasetsTab(QWidget):
         ds = self._require_ds()
         samples = [s for s in self._selected_samples() if s.has_annotation]
         if ds is None or not samples:
-            QMessageBox.information(self, "解除配对", "请选中有掩码的样本。")
+            QMessageBox.information(self, tr("解除配对"), tr("请选中有掩码的样本。"))
             return
-        if QMessageBox.question(self, "解除配对", f"删除 {len(samples)} 个样本的掩码文件？原图保留。") \
+        if QMessageBox.question(self, tr("解除配对"), tr("删除 {} 个样本的掩码文件？原图保留。", len(samples))) \
                 != QMessageBox.StandardButton.Yes:
             return
         for s in samples:
@@ -721,7 +762,7 @@ class DatasetsTab(QWidget):
         ds.save()
         self._notify()
         if skipped:
-            QMessageBox.information(self, "状态", f"{skipped} 个样本没有掩码，已跳过。")
+            QMessageBox.information(self, tr("状态"), tr("{} 个样本没有掩码，已跳过。", skipped))
 
     def _delete_samples(self) -> None:
         ds = self._require_ds()
@@ -729,7 +770,7 @@ class DatasetsTab(QWidget):
         if ds is None or not samples:
             return
         if QMessageBox.question(
-            self, "删除样本", f"从数据集删除 {len(samples)} 个样本（含原图与掩码文件）？"
+            self, tr("删除样本"), tr("永久删除 {} 个样本的原图与掩码？", len(samples))
         ) != QMessageBox.StandardButton.Yes:
             return
         for s in samples:
@@ -742,14 +783,14 @@ class DatasetsTab(QWidget):
         ds = self._require_ds()
         samples = self._selected_samples()
         if ds is None or not samples:
-            QMessageBox.information(self, "设置划分", "请先在样本列表中选中样本（可多选）。")
+            QMessageBox.information(self, tr("设置划分"), tr("请选择样本。"))
             return
-        options = [(s, f"{split_label(s)} ({s})") for s in SPLITS] + [(None, UNSPLIT_LABEL)]
-        labels = [label for _, label in options]
+        options = [(s, split_label(s)) for s in SPLITS] + [(None, UNSPLIT_LABEL)]
+        labels = [tr(label) for _, label in options]
         current = {s.split for s in samples}
         idx = next((i for i, (k, _) in enumerate(options) if current == {k}), 0)
         choice, ok = QInputDialog.getItem(
-            self, "设置划分", f"把选中的 {len(samples)} 个样本移到（原图与掩码会移动到对应子目录）:",
+            self, tr("设置划分"), tr("将 {} 组原图与掩码移至:", len(samples)),
             labels, idx, False,
         )
         if not ok:
@@ -764,14 +805,14 @@ class DatasetsTab(QWidget):
         if ds is None:
             return
         if not ds.samples:
-            QMessageBox.information(self, "随机划分", "数据集中还没有样本。")
+            QMessageBox.information(self, tr("随机划分"), tr("数据集中还没有样本。"))
             return
         dlg = SplitDialog(ds, [s.id for s in self._selected_samples()], self)
         if dlg.exec() != SplitDialog.DialogCode.Accepted:
             return
         inputs = dlg.tool_inputs()
         if "sample_ids" not in inputs and ds.has_splits and QMessageBox.question(
-            self, "随机划分", "将对全部样本重新划分，现有的 train / val / test 划分会被打乱。继续吗？"
+            self, tr("随机划分"), tr("将对全部样本重新划分，现有的 train / val / test 划分会被打乱。继续吗？")
         ) != QMessageBox.StandardButton.Yes:
             return
         self._start_task("datasets.split", {"dataset_id": ds.id, **inputs}, "split")
@@ -783,7 +824,7 @@ class DatasetsTab(QWidget):
         self._legend.setText(self._legend_html())
         if ds is None or not samples:
             self._canvas.clear()
-            self._preview_info.setText("选择样本查看原图与掩码叠加；滚轮缩放，中键拖动")
+            self._preview_info.clear()
             return
         s = samples[0]
         fit = False
@@ -795,20 +836,20 @@ class DatasetsTab(QWidget):
                 fit = True
             _, rgb, index = self._preview_cache
         except Exception as e:
-            self._preview_info.setText(f"无法加载: {e}")
+            set_text(self._preview_info, "无法加载: {}", e)
             return
-        info = f"{s.image_name}　{STATUS_LABELS.get(s.status, s.status)}"
+        info = f"{s.image_name}　{tr(STATUS_LABELS.get(s.status, s.status))}"
         display = rgb
         if index is not None:
             if index.shape[:2] != rgb.shape[:2]:
-                info += f"　⚠ 尺寸不一致（原图 {rgb.shape[1]}×{rgb.shape[0]}，掩码 {index.shape[1]}×{index.shape[0]}）"
+                info += tr("　⚠ 尺寸不符 · 原图 {}×{} · 掩码 {}×{}", rgb.shape[1], rgb.shape[0], index.shape[1], index.shape[0])
             elif self._show_mask.isChecked():
                 display = mask_io.overlay(rgb, index, ds.meta.classes, self._alpha.value() / 100.0)
             vals = sorted(set(np.unique(index).tolist()))
             unknown = [v for v in vals if v not in ds.meta.class_ids]
-            info += f"　标签值 {vals[:12]}" + (f"　⚠ 未定义 {unknown[:8]}（显示为品红）" if unknown else "")
+            info += tr("　标签值 {}", vals[:12]) + (tr("　⚠ 未定义 {}", unknown[:8]) if unknown else "")
         else:
-            info += "　无掩码"
+            info += tr("　无掩码")
         self._canvas.set_pixmap(QPixmap.fromImage(numpy_rgb_to_qimage(display)))
         if fit:
             self._canvas.fitInView(self._canvas.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
@@ -846,14 +887,17 @@ class DatasetsTab(QWidget):
         for k, v in enumerate(unknown):
             r = len(rows) + k
             self._class_table.setItem(r, 0, _ro_item(str(v)))
-            warn = _ro_item("⚠ 未定义（掩码中存在）")
+            warn = _ro_item(tr("⚠ 未定义"))
             warn.setForeground(QColor(200, 0, 120))
             self._class_table.setItem(r, 1, warn)
             self._class_table.setItem(r, 2, _ro_item(""))
             self._class_table.setItem(r, 3, _ro_item(str(self._usage[v]["samples"])))
             self._class_table.setItem(r, 4, _ro_item(str(self._usage[v]["pixels"])))
-        mapping = ", ".join(f"{k}→{v}" for k, v in sorted(ds.meta.value_mapping.items()))
-        self._mapping_label.setText(f"外部掩码映射: {mapping or '（空）'}")
+        self._update_mapping_label()
+
+    def _update_mapping_label(self) -> None:
+        mapping = ", ".join(f"{k}→{v}" for k, v in sorted(self._ds.meta.value_mapping.items()))
+        self._mapping_label.setText(tr("外部掩码映射: {}", mapping or tr("无")))
 
     def _selected_class_ids(self) -> list[int]:
         ids = []
@@ -871,39 +915,39 @@ class DatasetsTab(QWidget):
         ds = self._require_ds()
         if ds is None:
             return
-        name, ok = QInputDialog.getText(self, "新增类别", f"类别名称（编号将为 {ds.meta.next_class_id()}）:")
+        name, ok = QInputDialog.getText(self, tr("新增类别"), tr("类别 {} 名称:", ds.meta.next_class_id()))
         if not ok:
             return
         try:
             ds.add_class(name)
         except DatasetError as e:
-            QMessageBox.warning(self, "新增类别", str(e))
+            QMessageBox.warning(self, tr("新增类别"), str(e))
             return
         self._save_labels()
 
     def _rename_class(self) -> None:
         ids = self._selected_class_ids()
         if self._ds is None or len(ids) != 1:
-            QMessageBox.information(self, "重命名类别", "请选中一个类别。")
+            QMessageBox.information(self, tr("重命名类别"), tr("请选中一个类别。"))
             return
         cls = self._ds.meta.class_by_id(ids[0])
-        name, ok = QInputDialog.getText(self, "重命名类别", "新名称:", text=cls.name)
+        name, ok = QInputDialog.getText(self, tr("重命名类别"), tr("新名称:"), text=cls.name)
         if not ok:
             return
         try:
             self._ds.rename_class(cls.id, name)
         except DatasetError as e:
-            QMessageBox.warning(self, "重命名类别", str(e))
+            QMessageBox.warning(self, tr("重命名类别"), str(e))
             return
         self._save_labels()
 
     def _recolor_class(self) -> None:
         ids = self._selected_class_ids()
         if self._ds is None or len(ids) != 1:
-            QMessageBox.information(self, "改颜色", "请选中一个类别。")
+            QMessageBox.information(self, tr("改颜色"), tr("请选中一个类别。"))
             return
         cls = self._ds.meta.class_by_id(ids[0])
-        color = QColorDialog.getColor(QColor(*cls.color), self, f"类别 {cls.name} 的显示颜色")
+        color = QColorDialog.getColor(QColor(*cls.color), self, tr("类别 {} 的显示颜色", cls.name))
         if not color.isValid():
             return
         self._ds.set_class_color(cls.id, (color.red(), color.green(), color.blue()))
@@ -912,13 +956,13 @@ class DatasetsTab(QWidget):
     def _compute_usage(self) -> bool:
         if self._require_ds() is None:
             return False
-        dlg, progress = _progress_dialog(self, "统计类别用量…")
+        dlg, progress = _progress_dialog(self, tr("统计类别用量…"))
         try:
             self._usage = self._ds.class_usage(progress=progress, cancel=dlg.wasCanceled)
         except RuntimeError:
             return False
         except Exception as e:
-            QMessageBox.warning(self, "统计用量", str(e))
+            QMessageBox.warning(self, tr("统计用量"), str(e))
             return False
         finally:
             dlg.close()
@@ -929,38 +973,41 @@ class DatasetsTab(QWidget):
         ds = self._require_ds()
         src = [i for i in self._selected_class_ids() if i != BACKGROUND_ID]
         if ds is None or not src:
-            QMessageBox.information(self, "合并类别", "请选中要合并的类别（背景不能作为源）。")
+            QMessageBox.information(self, tr("合并类别"), tr("请选择要合并的前景类别。"))
             return
         targets = [c for c in sorted(ds.meta.classes, key=lambda c: c.id) if c.id not in src]
         labels = [f"{c.id}  {c.name}" for c in targets]
-        choice, ok = QInputDialog.getItem(self, "合并类别", "合并到:", labels, 0, False)
+        choice, ok = QInputDialog.getItem(self, tr("合并类别"), tr("合并到:"), labels, 0, False)
         if not ok:
             return
         target = targets[labels.index(choice)].id
         if self._usage is None and not self._compute_usage():
             return
         p = ds.merge_preview(src, target, self._usage)
-        lines = [f"类别 {cid}（{ds.meta.class_by_id(cid).name}）：{v['samples']} 个样本，{v['pixels']} 像素"
-                 + (f"，{v.get('instances', 0)} 个实例" if v.get("instances") else "")
+        lines = [tr("类别 {} · {}：{} 个样本，{} 像素", cid, ds.meta.class_by_id(cid).name, v['samples'], v['pixels'])
+                 + (tr("，{} 个实例", v.get('instances', 0)) if v.get("instances") else "")
                  for cid, v in p["per_class"].items()]
-        msg = (f"将把以下类别合并到「{ds.meta.class_by_id(target).name}」并重写掩码：\n\n" + "\n".join(lines)
-               + f"\n\n共影响约 {p['samples_upper_bound']} 个样本、{p['pixels']} 像素。源类别定义将被移除，"
-                 "此操作直接修改当前数据集。\n建议先「复制」数据集作为备份。继续吗？")
-        if QMessageBox.question(self, "合并类别 - 影响范围", msg) != QMessageBox.StandardButton.Yes:
+        msg = (tr("将把以下类别合并到「{}」并重写掩码：\n\n", ds.meta.class_by_id(target).name) + "\n".join(lines)
+               + tr(
+                    "\n\n共影响约 {} 个样本、{} 像素。源类别定义将被移除，此操作直接修改当前数据集。\n建议先「复制」数据集作为备份。继续吗？",
+                    p['samples_upper_bound'],
+                    p['pixels'],
+                ))
+        if QMessageBox.question(self, tr("合并类别 - 影响范围"), msg) != QMessageBox.StandardButton.Yes:
             return
         self._start_task("datasets.merge_classes", {"dataset_id": ds.id, "sources": src, "target": target}, "merge")
 
     def _delete_class(self) -> None:
         ids = self._selected_class_ids()
         if self._ds is None or len(ids) != 1:
-            QMessageBox.information(self, "删除类别", "请选中一个类别。")
+            QMessageBox.information(self, tr("删除类别"), tr("请选中一个类别。"))
             return
         if self._usage is None and not self._compute_usage():
             return
         try:
             self._ds.delete_class(ids[0], self._usage)
         except DatasetError as e:
-            QMessageBox.warning(self, "删除类别", str(e))
+            QMessageBox.warning(self, tr("删除类别"), str(e))
             return
         self._save_labels()
 
@@ -987,20 +1034,20 @@ class DatasetsTab(QWidget):
         self._issue_table.setRowCount(len(issues))
         names = {s.id: s.image_name for s in self._ds.samples} if self._ds else {}
         for r, i in enumerate(issues):
-            lvl = _ro_item("错误" if i["severity"] == "error" else "警告")
+            lvl = _ro_item(tr("错误" if i["severity"] == "error" else "警告"))
             lvl.setForeground(QColor(200, 30, 30) if i["severity"] == "error" else QColor(190, 120, 0))
             self._issue_table.setItem(r, 0, lvl)
-            self._issue_table.setItem(r, 1, _ro_item(ISSUE_LABELS.get(i["kind"], i["kind"])))
+            self._issue_table.setItem(r, 1, _ro_item(tr(ISSUE_LABELS.get(i["kind"], i["kind"]))))
             sid = i.get("sample_id") or ""
             it = _ro_item(names.get(sid, sid))
             it.setData(Qt.ItemDataRole.UserRole, sid)
             self._issue_table.setItem(r, 2, it)
             self._issue_table.setItem(r, 3, _ro_item(i["message"]))
         n_err = sum(1 for i in issues if i["severity"] == "error")
-        self._issue_summary.setText(
-            f"错误 {n_err} 项，警告 {len(issues) - n_err} 项。双击定位到样本；样本列表可筛选「有问题」。\n报告: {report_path}"
-            if issues else f"未发现问题。报告: {report_path}"
-        )
+        if issues:
+            set_text(self._issue_summary, "错误 {} 项，警告 {} 项。\n报告: {}", n_err, len(issues) - n_err, report_path)
+        else:
+            set_text(self._issue_summary, "未发现问题。报告: {}", report_path)
         self._fill_samples()
 
     def _locate_issue(self, row: int, _col: int) -> None:
@@ -1016,8 +1063,8 @@ class DatasetsTab(QWidget):
         self._conv_kind.clear()
         if self._ds is not None:
             allowed = "instance_to_semantic" if self._ds.meta.task_type == "instance" else "semantic_to_instance"
-            self._conv_kind.addItem(CONVERSIONS[allowed], allowed)
-            suffix = "语义" if allowed == "instance_to_semantic" else "实例候选"
+            self._conv_kind.addItem(tr(CONVERSIONS[allowed]), allowed)
+            suffix = tr("语义") if allowed == "instance_to_semantic" else tr("实例候选")
             self._conv_name.setText(f"{self._ds.name}-{suffix}")
         self._conv_kind.blockSignals(False)
         self._on_conv_kind_changed()
@@ -1027,10 +1074,9 @@ class DatasetsTab(QWidget):
         is_s2i = kind == "semantic_to_instance"
         self._min_area.setEnabled(is_s2i)
         self._connectivity.setEnabled(is_s2i)
-        self._conv_note.setText({
-            "semantic_to_instance": "语义转实例不能可靠还原对象：按每个类别的连通域生成候选实例，粘连的对象会被视为一个，"
-                                    "结果标记为“预测/候选”，需人工复核。",
-            "instance_to_semantic": "实例转语义会丢失个体区分：重叠像素取编号较大实例的类别。",
+        set_text(self._conv_note, {
+            "semantic_to_instance": "相连的对象会合并为同一实例，结果需复核。",
+            "instance_to_semantic": "转换后不保留实例编号，重叠处取较大编号的类别。",
         }.get(kind, ""))
 
     def _run_convert(self) -> None:
@@ -1040,7 +1086,7 @@ class DatasetsTab(QWidget):
             return
         name = self._conv_name.text().strip()
         if not name:
-            QMessageBox.warning(self, "转换", "请填写新数据集名称。")
+            QMessageBox.warning(self, tr("转换"), tr("请填写新数据集名称。"))
             return
         self._start_task("datasets.convert", {
             "dataset_id": ds.id, "kind": kind, "name": name,
@@ -1051,7 +1097,7 @@ class DatasetsTab(QWidget):
         ds = self._require_ds()
         if ds is None:
             return
-        out = QFileDialog.getExistingDirectory(self, "选择导出目录（建议空目录）", str(Path.home()))
+        out = QFileDialog.getExistingDirectory(self, tr("选择导出目录"), str(Path.home()))
         if not out:
             return
         self._start_task("datasets.export", {
@@ -1071,7 +1117,9 @@ class DatasetsTab(QWidget):
         self._progress.setRange(0, 0)
         self._progress.show()
         self._cancel_btn.show()
-        self._status.setText("任务运行中…")
+        self._status_timer.stop()
+        set_text(self._status, "任务运行中…")
+        self._status.show()
         self._task_id = self._app.tasks.run_tool(tool_id, {"datasets_root": str(self._service.root), **inputs})
 
     def _cancel_task(self) -> None:
@@ -1085,7 +1133,7 @@ class DatasetsTab(QWidget):
             if state.progress is not None:
                 self._progress.setRange(0, 1000)
                 self._progress.setValue(int(state.progress * 1000))
-            self._status.setText(state.message)
+            set_text(self._status, state.message)
             return
         if state.status not in ("success", "failed", "cancelled"):
             return
@@ -1098,37 +1146,61 @@ class DatasetsTab(QWidget):
         self._progress.hide()
         self._cancel_btn.hide()
         if state.status != "success":
-            self._status.setText(f"任务{'已取消' if state.status == 'cancelled' else '失败'}")
             if state.status == "failed":
-                QMessageBox.critical(self, "任务失败", (state.error or state.message)[:2000])
+                self._status.hide()
+                QMessageBox.critical(self, tr("任务失败"), (state.error or state.message)[:2000])
+            else:
+                set_text(self._status, "已取消")
+                self._status_timer.start()
             self._notify()
             return
         result = state.result
-        self._status.setText(result.message)
         metrics = result.metrics or {}
-        report = metrics.get("report")
+        report = metrics.get("report") or {}
         if report:
             self._report.setPlainText(self._format_report(report))
         new_id = metrics.get("dataset_id")
         if kind == "validate":
+            self._status.hide()
             self._show_issues(metrics.get("issues", []), metrics.get("report_path", ""))
             return
         if kind in ("import", "convert") and new_id:
             self._service.set_current(new_id)
         self._notify(new_id)
+        self._show_result(kind, metrics, report)
         if report and report.get("failed"):
-            QMessageBox.warning(self, "完成（有失败项）", result.message + "\n\n" + "\n".join(
+            self._status.hide()
+            QMessageBox.warning(self, tr("部分失败"), self._status.text() + "\n\n" + "\n".join(
                 f"{f.get('file') or f.get('sample')}: {f['error']}" for f in report["failed"][:15]
             ))
-        elif kind in ("import", "convert", "export", "merge", "pair_masks", "split"):
-            QMessageBox.information(self, "完成", result.message)
+        else:
+            self._status_timer.start()
+
+    def _show_result(self, kind, metrics, report):
+        """Render structured results in the UI language without changing the stored report."""
+        if kind == "import":
+            set_text(self._status, "已导入 {} 张图像、{} 个掩码", report["images"], report["masks"])
+        elif kind == "convert":
+            set_text(self._status, "已转换 {} 个样本", report["samples"])
+        elif kind == "export":
+            set_text(self._status, "已导出 {} 张图像、{} 个掩码至 {}", report["images"], report["masks"], report["out_dir"])
+        elif kind == "merge":
+            set_text(self._status, "已合并 {} 个样本、{} 个像素", metrics["samples"], metrics["pixels"])
+        elif kind == "pair_masks":
+            set_text(self._status, "已配对 {} 个掩码", report["written"])
+        elif kind == "add_images":
+            set_text(self._status, "已添加 {} 张图像", metrics["added"])
+        elif kind == "split":
+            set_text(self._status, "划分完成")
+        else:
+            set_text(self._status, "完成")
 
     @staticmethod
     def _format_report(report: dict) -> str:
         lines = []
         for k, v in report.items():
             if isinstance(v, list):
-                lines.append(f"{k}: {len(v)} 项")
+                lines.append(tr("{}: {} 项", k, len(v)))
                 lines += [f"  - {x}" for x in v[:20]]
                 if len(v) > 20:
                     lines.append("  …")
@@ -1139,7 +1211,3 @@ class DatasetsTab(QWidget):
     def wait_workers(self) -> None:
         if self._task_id is not None and self._app.tasks is not None:
             self._app.tasks.wait_task(self._task_id)
-
-
-def build_datasets_tab(parent=None, app=None) -> QWidget:
-    return DatasetsTab(parent, platform_app=app)

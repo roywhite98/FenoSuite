@@ -26,7 +26,7 @@ SPLIT_ALIASES = {
 LAYOUTS = ("auto", "same_dir", "split_dir")
 LAYOUT_LABELS = {
     "auto": "自动识别",
-    "same_dir": "同目录（原图 + *_mask）",
+    "same_dir": "同目录",
     "split_dir": "images / masks 分目录",
 }
 

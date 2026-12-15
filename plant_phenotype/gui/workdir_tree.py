@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Set, Tuple
 
+from plant_phenotype.gui.i18n import tr
+
 from PyQt6.QtCore import Qt, pyqtSignal, QDir, QSettings, QEvent
 from PyQt6.QtGui import QAction, QStandardItemModel, QStandardItem
 from PyQt6.QtWidgets import (
@@ -60,7 +62,7 @@ class WorkdirTreePanel(QWidget):
         # 外层已有标题（如 QDockWidget）时传 title=""，避免重复「工作目录」等字样
         if title and str(title).strip():
             layout.addWidget(QLabel(title))
-        btn = QPushButton("选择工作目录...")
+        btn = QPushButton("选择工作目录")
         btn.clicked.connect(self._select_root)
         layout.addWidget(btn)
         self._tree = QTreeView()
@@ -118,7 +120,7 @@ class WorkdirTreePanel(QWidget):
             start = saved
         elif self._root_path and self._root_path.is_dir():
             start = str(self._root_path)
-        d = QFileDialog.getExistingDirectory(self, "选择工作目录（原图/掩码所在根目录）", start)
+        d = QFileDialog.getExistingDirectory(self, tr("选择工作目录"), start)
         if not d:
             return
         self.set_root_path(Path(d))
@@ -212,10 +214,10 @@ class WorkdirTreePanel(QWidget):
         else:
             paths_for_delete = [path] if path is not None else []
         menu = QMenu(self)
-        act_delete = QAction("删除", self)
-        act_rename = QAction("重命名", self)
-        act_new = QAction("新建文件夹", self)
-        act_open = QAction("在文件管理器打开", self)
+        act_delete = QAction(tr("删除"), self)
+        act_rename = QAction(tr("重命名"), self)
+        act_new = QAction(tr("新建文件夹"), self)
+        act_open = QAction(tr("在文件管理器打开"), self)
         act_delete.triggered.connect(lambda: self._workdir_delete(paths_for_delete))
         act_rename.triggered.connect(lambda: self._workdir_rename(path))
         act_new.triggered.connect(lambda: self._workdir_new_folder(path))
@@ -234,13 +236,13 @@ class WorkdirTreePanel(QWidget):
             paths = [paths]
         paths = [p for p in paths if p is not None and p.exists()]
         if not paths:
-            QMessageBox.information(self, "删除", "请选中要删除的文件或文件夹。")
+            QMessageBox.information(self, tr("删除"), tr("请选中要删除的文件或文件夹。"))
             return
         root_resolved = self._root_path.resolve() if self._root_path else None
         allowed = []
         for p in paths:
             if root_resolved and p.resolve() == root_resolved:
-                QMessageBox.warning(self, "删除", "不能删除工作目录根。")
+                QMessageBox.warning(self, tr("删除"), tr("不能删除工作目录根。"))
                 return
             allowed.append(p)
         paths = allowed
@@ -248,15 +250,15 @@ class WorkdirTreePanel(QWidget):
             return
         n = len(paths)
         if n == 1:
-            msg = f"确定从磁盘删除吗？\n{paths[0]}"
+            msg = tr("确定从磁盘删除吗？\n{}", paths[0])
         else:
             preview = "\n".join(p.name for p in paths[:10])
             if n > 10:
-                preview += f"\n... 共 {n} 项"
-            msg = f"确定从磁盘删除以下 {n} 项吗？\n\n{preview}"
+                preview += tr("\n... 共 {} 项", n)
+            msg = tr("确定从磁盘删除以下 {} 项吗？\n\n{}", n, preview)
         reply = QMessageBox.question(
             self,
-            "删除",
+            tr("删除"),
             msg,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -280,23 +282,23 @@ class WorkdirTreePanel(QWidget):
             self.set_root_path(self._root_path)
         if failed:
             QMessageBox.critical(
-                self, "错误", "部分删除失败:\n" + "\n".join(f"{p}: {e}" for p, e in failed)
+                self, tr("错误"), tr("部分删除失败:\n") + "\n".join(f"{p}: {e}" for p, e in failed)
             )
         elif n == 1:
-            QMessageBox.information(self, "删除", f"已删除: {paths[0].name}")
+            QMessageBox.information(self, tr("删除"), tr("已删除: {}", paths[0].name))
         else:
-            QMessageBox.information(self, "删除", f"已删除 {n} 项。")
+            QMessageBox.information(self, tr("删除"), tr("已删除 {} 项。", n))
 
     def _workdir_rename(self, path: Optional[Path]) -> None:
         if path is None or not path.exists():
-            QMessageBox.information(self, "重命名", "请选中要重命名的文件或文件夹。")
+            QMessageBox.information(self, tr("重命名"), tr("请选中要重命名的文件或文件夹。"))
             return
         if self._root_path is not None and path.resolve() == self._root_path.resolve():
-            QMessageBox.warning(self, "重命名", "不能重命名工作目录根。")
+            QMessageBox.warning(self, tr("重命名"), tr("不能重命名工作目录根。"))
             return
         default_name = path.name
         new_name, ok = QInputDialog.getText(
-            self, "重命名", "新名称:", text=default_name
+            self, tr("重命名"), tr("新名称:"), text=default_name
         )
         if not ok or not new_name.strip():
             return
@@ -305,11 +307,11 @@ class WorkdirTreePanel(QWidget):
             return
         new_path = path.parent / new_name
         if new_path.exists():
-            QMessageBox.warning(self, "重命名", f"已存在同名项: {new_name}")
+            QMessageBox.warning(self, tr("重命名"), tr("已存在同名项: {}", new_name))
             return
         try:
             path.rename(new_path)
-            QMessageBox.information(self, "重命名", f"已重命名为: {new_name}")
+            QMessageBox.information(self, tr("重命名"), tr("已重命名为: {}", new_name))
             if self._fs_model is not None and self._root_path is not None:
                 root_str = str(self._root_path)
                 self._fs_model.setRootPath(root_str)
@@ -317,24 +319,24 @@ class WorkdirTreePanel(QWidget):
             else:
                 self.set_root_path(self._root_path)
         except OSError as e:
-            QMessageBox.critical(self, "错误", f"重命名失败: {e}")
+            QMessageBox.critical(self, tr("错误"), tr("重命名失败: {}", e))
 
     def _workdir_new_folder(self, path: Optional[Path]) -> None:
         if path is None:
             if self._root_path is None or not self._root_path.is_dir():
-                QMessageBox.warning(self, "新建文件夹", "请先选择工作目录，或在树中选中一个文件夹。")
+                QMessageBox.warning(self, tr("新建文件夹"), tr("请先选择工作目录，或在树中选中一个文件夹。"))
                 return
             parent = self._root_path
         else:
             parent = path if path.is_dir() else path.parent
-        name, ok = QInputDialog.getText(self, "新建文件夹", "文件夹名称:", text="新建文件夹")
+        name, ok = QInputDialog.getText(self, tr("新建文件夹"), tr("文件夹名称:"), text=tr("新建文件夹"))
         if not ok or not name.strip():
             return
         name = name.strip()
         new_path = parent / name
         try:
             new_path.mkdir(parents=True, exist_ok=True)
-            QMessageBox.information(self, "新建文件夹", f"已创建: {new_path}")
+            QMessageBox.information(self, tr("新建文件夹"), tr("已创建: {}", new_path))
             if self._fs_model is not None and self._root_path is not None:
                 root_str = str(self._root_path)
                 self._fs_model.setRootPath(root_str)
@@ -342,12 +344,12 @@ class WorkdirTreePanel(QWidget):
             else:
                 self.set_root_path(self._root_path)
         except OSError as e:
-            QMessageBox.critical(self, "错误", f"创建失败: {e}")
+            QMessageBox.critical(self, tr("错误"), tr("创建失败: {}", e))
 
     def _workdir_open(self, path: Optional[Path]) -> None:
         if path is None:
             if self._root_path is None or not self._root_path.is_dir():
-                QMessageBox.warning(self, "在文件管理器打开", "请先选择工作目录。")
+                QMessageBox.warning(self, tr("在文件管理器打开"), tr("请先选择工作目录。"))
                 return
             path = self._root_path
         else:
@@ -361,4 +363,4 @@ class WorkdirTreePanel(QWidget):
             else:
                 subprocess.run(["xdg-open", path], check=False)
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"打开失败: {e}")
+            QMessageBox.critical(self, tr("错误"), tr("打开失败: {}", e))

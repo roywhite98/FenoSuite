@@ -1,16 +1,9 @@
 # -*- coding: utf-8 -*-
-"""训练对外门面（本地训练 + 远程训练客户端）。"""
+"""训练对外门面（本地训练和 SSH 远程训练）。"""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Callable, Optional
-
-from plant_phenotype.training.remote_client import (
-    DEFAULT_REMOTE_URL,
-    poll_remote_job,
-    run_remote_training,
-    submit_remote_job,
-)
 
 
 class TrainingFacade:
@@ -33,25 +26,6 @@ class TrainingFacade:
             line_callback=line_callback,
             use_cpu=use_cpu,
             resume_from=resume_from,
-        )
-
-    def run_remote(
-        self,
-        base_url: str,
-        config_path: str,
-        data_root: str,
-        *,
-        poll_interval: float = 2.0,
-        line_callback: Optional[Callable[[str], None]] = None,
-        should_cancel: Optional[Callable[[], bool]] = None,
-    ) -> str:
-        return run_remote_training(
-            base_url=base_url,
-            config_path=config_path,
-            data_root=data_root,
-            poll_interval=poll_interval,
-            line_callback=line_callback,
-            should_cancel=should_cancel,
         )
 
     def run_ssh(
@@ -101,10 +75,6 @@ class TrainingFacade:
         """包内默认 UNet 训练配置路径。"""
         return Path(__file__).resolve().parents[1] / "resources" / "configs" / "unet.yaml"
 
-    def default_remote_url(self) -> str:
-        """默认远程训练服务地址。"""
-        return DEFAULT_REMOTE_URL
-
 
 _default_facade = TrainingFacade()
 
@@ -113,11 +83,4 @@ def get_facade() -> TrainingFacade:
     return _default_facade
 
 
-__all__ = [
-    "DEFAULT_REMOTE_URL",
-    "TrainingFacade",
-    "get_facade",
-    "poll_remote_job",
-    "run_remote_training",
-    "submit_remote_job",
-]
+__all__ = ["TrainingFacade", "get_facade"]

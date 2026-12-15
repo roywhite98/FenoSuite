@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 
+from plant_phenotype.gui.i18n import tr
+
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
@@ -158,6 +160,9 @@ class RootVectorCanvas(QGraphicsView):
             remaining -= step
         return QPointF(nodes[-1].x, nodes[-1].y)
 
+    def retranslate_data(self):
+        self._redraw()
+
     def _redraw(self):
         for item in self._overlays:
             self.scene().removeItem(item)
@@ -197,7 +202,7 @@ class RootVectorCanvas(QGraphicsView):
                 chosen = j.id == self._junction_id and self.mode == 'junction'
                 if states.get(j.id) != "accepted" or chosen:
                     self._dot(j.x, j.y, "#ffab32", 7 if chosen else 5, "#000000")
-                    self._label(j.x, j.y, " ?" if not chosen else " 交汇", "#ffab32")
+                    self._label(j.x, j.y, " ?" if not chosen else tr(" 交汇"), "#ffab32")
             ports = {p.id: p for p in doc.analysis_snapshot.ports}
             active = next((j for j in doc.analysis_snapshot.junctions if j.id == self._junction_id), None) if self.mode == 'junction' else None
             if active is not None:
@@ -223,7 +228,7 @@ class RootVectorCanvas(QGraphicsView):
             x = mark["x"] if isinstance(mark, dict) else mark.x
             y = mark["y"] if isinstance(mark, dict) else mark.y
             self._dot(x, y, "#43e9b4", 6, "#05281b")
-            self._label(x, y, f" 选点{i+1}", "#43e9b4")
+            self._label(x, y, tr(" 选点{}", i + 1), "#43e9b4")
 
     def _scale(self):
         return max(1e-9, abs(self.transform().m11()))
@@ -359,10 +364,10 @@ class RootVectorCanvas(QGraphicsView):
     def export_png(self, path):
         width, height = math.ceil(self._image_rect.width()), math.ceil(self._image_rect.height())
         if width * height > 100_000_000:
-            raise ValueError("图像超过 1 亿像素，请使用 SVG 导出")
+            raise ValueError(tr("图像超过 1 亿像素，请使用 SVG 导出"))
         image = QImage(width, height, QImage.Format.Format_ARGB32)
         if image.isNull():
-            raise ValueError("无法分配导出图像")
+            raise ValueError(tr("无法分配导出图像"))
         image.fill(QColor("#17202d"))
         selection = (self.selected_root_id, self.selected_node_id, self._junction_id, self._candidate_pairs)
         self.selected_root_id = self.selected_node_id = self._junction_id = None
@@ -377,4 +382,4 @@ class RootVectorCanvas(QGraphicsView):
             self.selected_root_id, self.selected_node_id, self._junction_id, self._candidate_pairs = selection
             self._redraw()
         if not image.save(str(path), "PNG"):
-            raise ValueError("PNG 保存失败")
+            raise ValueError(tr("PNG 保存失败"))

@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .i18n import set_text, tr
 from plant_phenotype.datasets.schema import STATUS_LABELS, TASK_TYPE_LABELS, Sample, split_label
 from plant_phenotype.datasets.store import Dataset
 
@@ -35,11 +36,13 @@ class DatasetSamplePanel(QWidget):
     displayModeChanged = pyqtSignal(str)  # "image" 或 "mask"
 
     def __init__(self, service, parent=None, sample_filter: Optional[Callable[[Sample], bool]] = None,
-                 empty_hint: str = "", default_display: str = "image") -> None:
+                 empty_hint: str = "", default_display: str = "image", *,
+                 show_dataset_info: bool = True) -> None:
         super().__init__(parent)
         self._service = service
         self._sample_filter = sample_filter
         self._empty_hint = empty_hint
+        self._show_dataset_info = show_dataset_info
         self._dataset: Dataset | None = None
         self._selected_id: str | None = None
         self._display_mode = "mask" if default_display == "mask" else "image"
@@ -52,7 +55,8 @@ class DatasetSamplePanel(QWidget):
 
         layout.addWidget(QLabel("当前数据集:"))
         self._combo = QComboBox()
-        self._combo.setToolTip("在此切换后，标注、训练、分割、根系表型及根系表型 beta 等页面同步使用该数据集")
+        self._combo.setProperty("dataItems", True)
+        self._combo.setToolTip("所有页面共享当前数据集")
         self._combo.currentIndexChanged.connect(self._on_combo_changed)
         layout.addWidget(self._combo)
 
@@ -120,21 +124,17 @@ class DatasetSamplePanel(QWidget):
         self.displayModeChanged.emit(mode)
 
     def refresh(self) -> None:
-        current = self._service.current_id
-        self._combo.blockSignals(True)
-        self._combo.clear()
-        self._combo.addItem("（未选择）", None)
-        for s in self._service.store.list_summaries():
-            self._combo.addItem(s.name, s.id)
-        idx = self._combo.findData(current) if current else 0
-        self._combo.setCurrentIndex(max(0, idx))
-        self._combo.blockSignals(False)
+        self._refresh_combo_only()
         try:
             self._dataset = self._service.current()
         except Exception as e:
             self._dataset = None
-            self._info.setText(f"加载失败: {e}")
-        self._update_info()
+            set_text(self._info, "加载失败: {}", e)
+            self._info.show()
+        else:
+            self._info.setVisible(self._show_dataset_info and self._dataset is not None)
+            if self._show_dataset_info:
+                self._update_info()
         self._fill_samples()
 
     def select_sample(self, sample_id: str, emit: bool = True) -> bool:
@@ -163,19 +163,39 @@ class DatasetSamplePanel(QWidget):
         self._selected_id = None
 
     # ---------- 内部 ----------
+    def retranslate_data(self) -> None:
+        if self._combo.count():
+            self._combo.setItemText(0, tr("未选择"))
+        if self._dataset is None:
+            return
+        if self._show_dataset_info:
+            self._update_info()
+        samples = {s.id: s for s in self._dataset.samples}
+        for row in range(self._list.count()):
+            item = self._list.item(row)
+            sample_id = item.data(Qt.ItemDataRole.UserRole)
+            if sample_id in samples:
+                item.setToolTip(self._sample_tip(samples[sample_id]))
+            elif not sample_id and self._empty_hint:
+                item.setText(tr(self._empty_hint))
+
+    @staticmethod
+    def _sample_tip(s: Sample) -> str:
+        return f"{s.id} · {tr(STATUS_LABELS.get(s.status, s.status))} · {tr(split_label(s.split))}"
+
     def _update_info(self) -> None:
         ds = self._dataset
         if ds is None:
-            self._info.setText("请先在「数据集」页新建或导入数据集，然后在此选择。")
+            self._info.clear()
             return
         s = ds.summary()
-        text = (f"{TASK_TYPE_LABELS.get(s.task_type, s.task_type)} · {s.n_samples} 张 · "
-                f"已标注 {s.n_annotated} · 预测 {s.n_predicted}")
+        text = tr("{} · {} 张 · 已标注 {} · 预测 {}", tr(TASK_TYPE_LABELS.get(s.task_type, s.task_type)),
+                  s.n_samples, s.n_annotated, s.n_predicted)
         if s.has_splits:
-            text += "\n" + s.split_text()
+            text += "\n" + s.split_text(tr)
         reason = ds.protection_reason()
         if reason:
-            text += "\n⚠ 只读：" + reason
+            text += tr("\n⚠ 只读：") + reason
         self._info.setText(text)
 
     def _fill_samples(self) -> None:
@@ -196,10 +216,10 @@ class DatasetSamplePanel(QWidget):
                 item = QListWidgetItem(f"● {s.image_name}")
                 item.setData(Qt.ItemDataRole.UserRole, s.id)
                 item.setForeground(STATUS_COLORS.get(s.status, QColor(0, 0, 0)))
-                item.setToolTip(f"{s.id} · {STATUS_LABELS.get(s.status, s.status)} · {split_label(s.split)}")
+                item.setToolTip(self._sample_tip(s))
                 self._list.addItem(item)
         if ds is not None and self._list.count() == 0 and self._empty_hint:
-            hint = QListWidgetItem(self._empty_hint)
+            hint = QListWidgetItem(tr(self._empty_hint))
             hint.setFlags(Qt.ItemFlag.NoItemFlags)
             self._list.addItem(hint)
         self._list.blockSignals(False)
@@ -211,7 +231,7 @@ class DatasetSamplePanel(QWidget):
         try:
             self._service.set_current(did)
         except ValueError as e:
-            QMessageBox.warning(self, "数据集", str(e))
+            QMessageBox.warning(self, tr("数据集"), str(e))
             self.refresh()
 
     def _on_item_changed(self, item: QListWidgetItem | None, _prev) -> None:
@@ -248,7 +268,7 @@ class DatasetSamplePanel(QWidget):
         current = self._service.current_id
         self._combo.blockSignals(True)
         self._combo.clear()
-        self._combo.addItem("（未选择）", None)
+        self._combo.addItem(tr("未选择"), None)
         for s in self._service.store.list_summaries():
             self._combo.addItem(s.name, s.id)
         self._combo.setCurrentIndex(max(0, self._combo.findData(current) if current else 0))

@@ -116,6 +116,11 @@ def postprocess(logits: np.ndarray, orig_size: tuple, pred_size: tuple, threshol
     return np.ascontiguousarray(out)
 
 
+def _check_cancel(cancel: Callable[[], bool] | None) -> None:
+    if cancel and cancel():
+        raise RuntimeError("cancelled")
+
+
 def run_prediction(
     model: torch.nn.Module,
     image_path: str,
@@ -123,16 +128,21 @@ def run_prediction(
     patch_size: tuple,
     threshold: float,
     remove_small: int,
+    cancel: Callable[[], bool] | None = None,
 ) -> np.ndarray:
     """单张图像预测，返回二值 mask (H,W) 0/255。"""
+    _check_cancel(cancel)
     image = _load_image_uint8_rgb(image_path)
+    _check_cancel(cancel)
     if image.size == 0 or image.shape[0] <= 0 or image.shape[1] <= 0:
         raise ValueError(f"图像为空或尺寸为 0，无法预测: {image_path}")
     x, orig_size, pred_size = preprocess_image(image, patch_size)
+    _check_cancel(cancel)
     x = x.to(device)
     with torch.inference_mode():
         logits = segmentation_logits(model(x))
     logits = logits.cpu().numpy()
+    _check_cancel(cancel)
     return postprocess(logits, orig_size, pred_size, threshold, remove_small)
 
 
@@ -144,6 +154,7 @@ def run_batch_prediction(
     no_cuda: bool = False,
     line_callback: Optional[Callable[[str], None]] = None,
     image_files: Optional[List[str]] = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> Tuple[int, List[str]]:
     """
     进程内批量预测。结果写入 output_dir/masks/。
@@ -163,8 +174,10 @@ def run_batch_prediction(
         project_root = os.path.dirname(os.path.dirname(config_abspath))
         ckpt_abs = os.path.normpath(os.path.join(project_root, checkpoint_path))
 
+    _check_cancel(cancel)
     device = torch.device("cuda" if torch.cuda.is_available() and not no_cuda else "cpu")
     model, cfg = ModelHolder.get(ckpt_abs, device)
+    _check_cancel(cancel)
     predict_cfg = cfg.get("predict", {})
     threshold = predict_cfg.get("threshold", 0.5)
     remove_small = predict_cfg.get("remove_small_objects", 0)
@@ -199,22 +212,29 @@ def run_batch_prediction(
     failed: List[str] = []
 
     for image_path in image_paths:
+        _check_cancel(cancel)
         name = image_path.name
         stem = image_path.stem
         mask_out_path = masks_dir / f"{stem}_mask.png"
         try:
-            mask = run_prediction(model, str(image_path), device, patch_size, threshold, remove_small)
+            mask = run_prediction(model, str(image_path), device, patch_size, threshold, remove_small, cancel=cancel)
+            _check_cancel(cancel)
             # cv2.imwrite 在 Windows 非 ASCII 路径下会静默失败
             ok, buf = cv2.imencode(".png", mask)
             if not ok:
                 raise RuntimeError("PNG 编码失败")
+            _check_cancel(cancel)
             buf.tofile(str(mask_out_path))
-            log(f"  {name} -> {mask_out_path.name}")
-            success_count += 1
         except Exception as e:
+            # A stop request is not a corrupt image or an inference failure.
+            _check_cancel(cancel)
             failed.append(name)
             log(f"  [错误] {name}: {e}")
+        else:
+            success_count += 1
+            log(f"  {name} -> {mask_out_path.name}")
 
+    _check_cancel(cancel)
     return success_count, failed
 
 

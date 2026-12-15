@@ -18,7 +18,6 @@ from plant_phenotype.app.tab_manager import TabContribution, TabManager  # noqa:
 from plant_phenotype.app.task_models import CancelToken  # noqa: E402
 from plant_phenotype.app.plugins.annotation.tools import TileDirectoryTool  # noqa: E402
 from plant_phenotype.app.plugins.root_phenotype.tools import RootAnalyzePipelineTool  # noqa: E402
-from plant_phenotype.app.plugins.training.tools import RemoteTrainTool  # noqa: E402
 
 try:
     import PyQt6.QtWidgets  # noqa: F401
@@ -84,7 +83,7 @@ class TestPlatform(unittest.TestCase):
         load_builtin_plugins(app)
         tool_ids = set(app.tools.ids())
         self.assertIn("training.local_train", tool_ids)
-        self.assertIn("training.remote_train", tool_ids)
+        self.assertNotIn("training.remote_train", tool_ids)
         self.assertIn("training.ssh_train", tool_ids)
         self.assertIn("training.ssh_check", tool_ids)
         self.assertIn("segmentation.batch_predict", tool_ids)
@@ -94,50 +93,12 @@ class TestPlatform(unittest.TestCase):
         self.assertIn("root.analyze", tool_ids)
         self.assertIn("datasets.import", tool_ids)
         self.assertIn("datasets.import_predictions", tool_ids)
-        self.assertIn("builtin.datasets.workspace", {t.id for t in app.tabs.contributions()})
-
-    def test_remote_train_tool_sync_mocked(self) -> None:
-        from unittest.mock import patch
-
-        tool = RemoteTrainTool()
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            cfg = base / "config.yaml"
-            cfg.write_text("train:\n  epochs: 1\n", encoding="utf-8")
-            data_dir = base / "data"
-            data_dir.mkdir()
-            (data_dir / "sample.txt").write_text("ok", encoding="utf-8")
-
-            logs: list[str] = []
-
-            class _LogReporter(_DummyReporter):
-                def log(self, message: str) -> None:
-                    logs.append(message)
-
-            poll_SideEffects = [
-                ("running", ["epoch 1/2", "loss: 0.5"], None),
-                ("success", ["epoch 1/2", "loss: 0.5", "epoch 2/2", "dice: 0.91"], None),
-            ]
-            with (
-                patch("plant_phenotype.training.remote_client.submit_remote_job", return_value="job-123") as mock_sub,
-                patch("plant_phenotype.training.remote_client.poll_remote_job", side_effect=poll_SideEffects),
-            ):
-                res = tool.run(
-                    {
-                        "base_url": "http://localhost:8765",
-                        "config_path": str(cfg),
-                        "data_root": str(data_dir),
-                        "poll_interval": 0.01,
-                    },
-                    PlatformApp().context,
-                    _LogReporter(),
-                    CancelToken(),
-                )
-            self.assertEqual(res.status, "success")
-            self.assertEqual(res.metrics.get("job_id"), "job-123")
-            mock_sub.assert_called_once()
-            self.assertIn("任务已提交: job-123", logs)
-            self.assertIn("dice: 0.91", logs)
+        self.assertEqual(
+            [t.id for t in app.tabs.contributions()],
+            [f"builtin.{name}.workspace" for name in (
+                "datasets", "annotation", "training", "segmentation", "root_phenotype", "root_phenotype_beta",
+            )],
+        )
 
     def test_root_analyze_tool_sync(self) -> None:
         mask_dir = _ROOT / "tests" / "fixtures" / "root_masks"
@@ -195,6 +156,46 @@ class TestPlatform(unittest.TestCase):
         loop.exec()
         self.assertIn("success", states)
         self.assertIsNotNone(shell.context.get_pipeline_result())
+
+    @unittest.skipUnless(_HAS_PYQT6, "需要安装 PyQt6")
+    def test_task_result_does_not_release_running_thread(self) -> None:
+        from threading import Event
+        from unittest.mock import patch
+        from PyQt6.QtCore import QEventLoop, QTimer
+        from PyQt6.QtWidgets import QApplication
+        from plant_phenotype.app.task_models import ToolResult
+        from plant_phenotype.app.task_runner import QtTaskRunner, _ToolWorker
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        shell = PlatformApp()
+        shell.register_tool(TileDirectoryTool())
+        runner = QtTaskRunner(shell.tools, shell.context)
+        loop = QEventLoop()
+        release = Event()
+
+        def finish_early(worker):
+            worker.finished_result.emit(worker._task_id, ToolResult(status="success"))
+            release.wait(5)
+
+        def on_state(state):
+            if state.status == "success":
+                loop.quit()
+
+        runner.task_state_changed.connect(on_state)
+        with patch.object(_ToolWorker, "run", finish_early):
+            tid = runner.run_tool("annotation.tile_directory", {})
+            worker = runner._workers[tid]
+            try:
+                QTimer.singleShot(3000, loop.quit)
+                loop.exec()
+                self.assertEqual(runner._tasks[tid].status, "success")
+                self.assertTrue(worker.isRunning())
+                self.assertIs(runner._workers.get(tid), worker)
+            finally:
+                release.set()
+                worker.wait(5000)
+                app.processEvents()
+            self.assertNotIn(tid, runner._workers)
 
     @unittest.skipUnless(_HAS_PYQT6, "需要安装 PyQt6")
     def test_qt_task_runner_tile_tool(self) -> None:

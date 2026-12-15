@@ -16,11 +16,12 @@ from PyQt6.QtGui import QImage
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QGraphicsPathItem, QGraphicsSimpleTextItem
 
+from plant_phenotype.gui.i18n import language, set_language, translate_ui
 from plant_phenotype.app.plugin_api import PlatformApp
 from plant_phenotype.app.task_models import Artifact, TaskState, ToolResult
 from plant_phenotype.app.task_runner import QtTaskRunner
 from plant_phenotype.app.plugins.root_phenotype_beta.controller import RootVectorController
-from plant_phenotype.app.plugins.root_phenotype_beta.plugin import get_plugin
+from plant_phenotype.app.plugins.root_phenotype_beta import get_plugin
 from plant_phenotype.app.plugins.root_phenotype_beta.tab import RootPhenotypeBetaTab
 from plant_phenotype.gui.root_vector_canvas import RootVectorCanvas
 from plant_phenotype.root_phenotype.facade import BaseMark, RootDocument, RootNode, VectorRoot, get_facade
@@ -66,6 +67,8 @@ class VectorUiTests(unittest.TestCase):
         cls.qt = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        self.addCleanup(set_language, language(), remember=False)
+        set_language("en", remember=False)
         self.platform = PlatformApp()
         self.runner = FakeRunner()
         self.platform.set_task_runner(self.runner)
@@ -170,6 +173,9 @@ class VectorUiTests(unittest.TestCase):
             self.assertTrue(tab.save_btn.isEnabled())
             self.assertFalse(tab.resolve_btn.isEnabled())
             self.assertTrue(tab.diameter_btn.isEnabled())
+            self.assertIn("Source mask unavailable", tab.status.text())
+            set_language("zh", remember=False)
+            translate_ui(tab)
             self.assertIn("源掩码不可用", tab.status.text())
         tab.close()
 
@@ -242,6 +248,11 @@ class VectorUiTests(unittest.TestCase):
             doc = tab.controller.document
             self.assertEqual(sorted(doc.root_order(r.id) for r in doc.roots), [0, 1])
             self.assertTrue(all(n.x < 105 for r in doc.roots for n in r.nodes))
+            self.assertIn("Primary 1", tab.overview.text())
+            self.assertIn("Lateral 1", tab.overview.text())
+            set_language("zh", remember=False)
+            translate_ui(tab)
+            tab.retranslate_data()
             self.assertIn('主根 1 条', tab.overview.text())
             self.assertIn('侧根 1 条', tab.overview.text())
             self.assertIs(tab.controller.document, self.platform.context.get_vector_document())

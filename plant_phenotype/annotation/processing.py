@@ -15,6 +15,8 @@ from plant_phenotype.annotation.config import (
     MASK_SUFFIX,
 )
 
+__all__ = ["to_png_and_binarize", "tile_and_filter", "run_preprocessing_on_dir"]
+
 
 def _ensure_png_path(image_path: Path, out_dir: Path) -> Path:
     stem = image_path.stem

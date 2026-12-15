@@ -21,8 +21,9 @@ class SegmentationFacade:
         checkpoint_path: str,
         image_path: str,
         no_cuda: bool = False,
+        cancel: Callable[[], bool] | None = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        return _run_single_preview(config_path, checkpoint_path, image_path, no_cuda)
+        return _run_single_preview(config_path, checkpoint_path, image_path, no_cuda, cancel=cancel)
 
     def batch_predict(
         self,
@@ -33,6 +34,7 @@ class SegmentationFacade:
         no_cuda: bool = False,
         line_callback: Optional[Callable[[str], None]] = None,
         image_files: Optional[List[str]] = None,
+        cancel: Callable[[], bool] | None = None,
     ) -> Tuple[int, List]:
         return _run_batch_prediction(
             config_path=config_path,
@@ -42,6 +44,7 @@ class SegmentationFacade:
             no_cuda=no_cuda,
             line_callback=line_callback,
             image_files=image_files,
+            cancel=cancel,
         )
 
     def overlay_mask(

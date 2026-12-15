@@ -15,8 +15,11 @@ from plant_phenotype.datasets.store import Dataset, DatasetStore, ProgressFn, no
 CancelFn = Callable[[], bool]
 
 
-def _check_cancel(cancel: CancelFn | None) -> None:
+def _check_cancel(cancel: CancelFn | None, *, pending: Dataset | None = None) -> None:
     if cancel and cancel():
+        # Files are copied incrementally. Keep the index consistent on Stop.
+        if pending is not None:
+            pending.save()
         raise RuntimeError("cancelled")
 
 
@@ -209,7 +212,7 @@ def add_images(ds: Dataset, files: Iterable[Path], progress: ProgressFn | None =
     splits = splits or {}
     added = []
     for i, f in enumerate(files):
-        _check_cancel(cancel)
+        _check_cancel(cancel, pending=ds if added else None)
         if progress:
             progress(i, len(files), Path(f).name)
         added.append(ds.add_image(Path(f), split=splits.get(str(f))).id)
@@ -254,7 +257,7 @@ def pair_masks_from_dir(ds: Dataset, mask_dir: str | Path, mask_suffix: str = "_
         report["preview"] = [{"sample": sid, "mask": str(p)} for sid, p in matches[:500]]
         return report
     for i, (sid, path) in enumerate(matches):
-        _check_cancel(cancel)
+        _check_cancel(cancel, pending=ds if report["written"] else None)
         if progress:
             progress(i, len(matches), path.name)
         sample = ds.sample(sid)
@@ -304,6 +307,7 @@ def predictions_to_dataset(store: DatasetStore, images: Iterable[Path], mask_dir
     images = list(images)
     prov = {"kind": "predict", "time": now_iso()}
     prov.update(provenance or {})
+    _check_cancel(cancel)
     ds = store.create(name, task_type="semantic", provenance=prov)
     n = len(images)
 

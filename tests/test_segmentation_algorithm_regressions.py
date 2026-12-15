@@ -18,7 +18,7 @@ from plant_phenotype.segmentation.predict import (
     load_model_and_config, preprocess_image, run_prediction,
 )
 from plant_phenotype.segmentation.runner import _load_image_rgb_uint8
-from plant_phenotype.training.dataset.root_dataset import RootSegDataset
+from plant_phenotype.training.dataset import RootSegDataset
 from plant_phenotype.training.train import build_transforms
 
 
@@ -40,7 +40,7 @@ class _LocalBackbone(torch.nn.Module):
 
 class TestSegmentationAlgorithms(unittest.TestCase):
     def setUp(self):
-        scratch = Path(__file__).resolve().parents[1] / "workspace" / "test_tmp"
+        scratch = Path(__file__).resolve().parents[1] / "workspace" / "tmp" / "tests"
         scratch.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(prefix="segmentation_", dir=scratch)
         self.addCleanup(self.temp.cleanup)

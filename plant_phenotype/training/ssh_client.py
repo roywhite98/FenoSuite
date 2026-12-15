@@ -18,8 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from plant_phenotype.training.bundle import build_bundle_zip
-from plant_phenotype.training.remote_client import pack_directory_to_zip
+from plant_phenotype.training.bundle import build_bundle_zip, pack_directory_to_zip
 
 DEFAULT_REMOTE_DIR = "~/fenosuite_train"
 DEFAULT_REMOTE_PYTHON = "python"
@@ -272,12 +271,15 @@ def _resolve_remote_dir(sftp, remote_dir: str) -> str:
     return remote_dir if remote_dir.startswith("/") else posixpath.join(home, remote_dir)
 
 
-def _upload(sftp, local: Path, remote: str, label: str, log: Callable[[str], None]) -> None:
+def _upload(sftp, local: Path, remote: str, label: str, log: Callable[[str], None],
+            check_cancel: Callable[[], None]) -> None:
+    check_cancel()
     total = local.stat().st_size
     log(f"上传{label}（{total / 1024 / 1024:.1f} MB）…")
     marks = {"next": 25}
 
     def progress(sent: int, size: int) -> None:
+        check_cancel()
         pct = int(sent * 100 / size) if size else 100
         if pct >= marks["next"] and pct < 100:
             log(f"  {label}已上传 {pct}%")
@@ -328,11 +330,48 @@ def _remote_exists(sftp, path: str) -> bool:
         return False
 
 
-def _kill_remote(client, job_dir: str) -> None:
-    pid_file = shlex.quote(posixpath.join(job_dir, "pid"))
-    _run(client, f"pid=$(cat {pid_file} 2>/dev/null) && "
-                 "{ kill -TERM -- -$pid 2>/dev/null || { pkill -TERM -P $pid; kill -TERM $pid; } 2>/dev/null; }; true",
-         timeout=30)
+# Run in the job directory on the Linux training host. Only signal the session
+# created for this job. A zombie may still have a PID but cannot run training.
+_STOP_SCRIPT = """
+import os, signal, subprocess, time
+from pathlib import Path
+
+for _ in range(30):
+    if Path('pid').is_file() and Path('pid').stat().st_size:
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit('Missing job PID')
+pid = int(Path('pid').read_text())
+if pid <= 1:
+    raise SystemExit('Invalid job PID')
+
+try:
+    if os.getsid(pid) != pid or os.getpgid(pid) != pid or not os.path.samefile(f'/proc/{pid}/cwd', 'code'):
+        raise SystemExit('PID does not belong to this job')
+    os.killpg(pid, signal.SIGTERM)
+except ProcessLookupError:
+    pass
+
+for _ in range(40):
+    rows = subprocess.check_output(['ps', '-eo', 'pgid=,stat='], text=True).splitlines()
+    if not any(int(group) == pid and not state.startswith('Z') for group, state in map(str.split, rows)):
+        print('STOP_CONFIRMED')
+        break
+    time.sleep(0.2)
+else:
+    raise SystemExit('Training processes still running after SIGTERM')
+"""
+
+
+def _kill_remote(client, job_dir: str, python: str) -> None:
+    try:
+        code, out = _run(client, f"cd {shlex.quote(job_dir)} && {python} -",
+                         stdin_text=_STOP_SCRIPT, timeout=30)
+        if code != 0 or "STOP_CONFIRMED" not in out.splitlines():
+            raise RuntimeError(out.strip()[-500:] or f"SSH exit code: {code}")
+    except Exception as exc:
+        raise RuntimeError(f"无法确认远端训练已停止，请检查任务目录: {job_dir}\n{exc}") from exc
 
 
 def run_ssh_training(
@@ -377,19 +416,16 @@ def run_ssh_training(
 
         with tempfile.TemporaryDirectory(prefix="fenosuite_ssh_") as td:
             code_zip = build_bundle_zip(Path(td) / "code.zip")
-            _upload(sftp, code_zip, posixpath.join(job_dir, "code.zip"), "训练代码", log)
+            _upload(sftp, code_zip, posixpath.join(job_dir, "code.zip"), "训练代码", log, check_cancel)
             check_cancel()
             log("正在打包数据目录…")
-            data_zip = pack_directory_to_zip(data_root)
-            try:
-                _upload(sftp, data_zip, posixpath.join(job_dir, "data.zip"), "数据", log)
-            finally:
-                data_zip.unlink(missing_ok=True)
+            data_zip = pack_directory_to_zip(data_root, Path(td) / "data.zip")
+            _upload(sftp, data_zip, posixpath.join(job_dir, "data.zip"), "数据", log, check_cancel)
         check_cancel()
         sftp.put(str(config_path), posixpath.join(job_dir, "config.yaml"))
         args = ["--config", "../config.yaml", "--data-root", "../data", "--save-dir", "../output"]
         if resume_from:
-            _upload(sftp, Path(resume_from), posixpath.join(job_dir, "resume.pth"), "继续训练权重", log)
+            _upload(sftp, Path(resume_from), posixpath.join(job_dir, "resume.pth"), "继续训练权重", log, check_cancel)
             args += ["--resume-from", "../resume.pth"]
         if use_cpu:
             args.append("--cpu")
@@ -406,24 +442,26 @@ def run_ssh_training(
         check_cancel()
 
         train_cmd = f"{py} -u -m plant_phenotype.training.train {' '.join(map(q, args))}"
-        inner = f"export PYTHONIOENCODING=utf-8; {train_cmd} > ../train.log 2>&1; echo $? > ../exit_code"
+        # Record the actual session leader inside setsid, even when setsid forks.
+        inner = (f"echo $$ > ../pid || exit 1; export PYTHONIOENCODING=utf-8; "
+                 f"{train_cmd} > ../train.log 2>&1; echo $? > ../exit_code")
         launch = (
-            f"cd {q(posixpath.join(job_dir, 'code'))} && "
-            f"nohup setsid sh -c {q(inner)} > /dev/null 2>&1 < /dev/null & echo $! > {q(posixpath.join(job_dir, 'pid'))}"
+            f"cd {q(posixpath.join(job_dir, 'code'))} || exit 1; "
+            f"nohup setsid sh -c {q(inner)} > /dev/null 2>&1 < /dev/null &"
         )
         code, out = _run(client, launch, timeout=30)
         if code != 0:
             raise RuntimeError(f"远端启动训练失败: {out.strip()}")
-        log("远端训练已启动（断开连接不会中断训练）")
-
         import paramiko
 
         tail = _LogTail(sftp, posixpath.join(job_dir, "train.log"), line_callback)
         exit_file = posixpath.join(job_dir, "exit_code")
         finished = False
         try:
+            log("远端训练已启动（断开连接不会中断训练）")
             polls = 0
             while True:
+                check_cancel()
                 tail.poll()
                 if _remote_exists(sftp, exit_file):
                     tail.poll(final=True)
@@ -445,11 +483,8 @@ def run_ssh_training(
             raise RuntimeError(f"SSH 连接中断（{e}），远端训练仍在后台运行，产物目录: {job_dir}/output") from e
         except BaseException:
             if not finished:
-                try:
-                    _kill_remote(client, job_dir)
-                    log("已终止远端训练进程")
-                except Exception:
-                    log(f"未能终止远端训练进程，可登录服务器检查: {job_dir}")
+                _kill_remote(client, job_dir, py)
+                log(f"远端训练已停止，已有产物保留在: {job_dir}/output")
             raise
 
         with sftp.open(exit_file, "r") as f:
@@ -463,8 +498,10 @@ def run_ssh_training(
         local_dir = Path(save_dir)
         local_dir.mkdir(parents=True, exist_ok=True)
         files = sorted(a.filename for a in sftp.listdir_attr(out_dir) if not stat.S_ISDIR(a.st_mode or 0))
+        check_cancel()
         log(f"下载训练产物（{len(files)} 个文件）到 {local_dir}")
         for name in files:
+            check_cancel()
             sftp.get(posixpath.join(out_dir, name), str(local_dir / name))
         sftp.close()
         return {"job_id": job_id, "remote_dir": job_dir, "save_dir": str(local_dir), "files": files}

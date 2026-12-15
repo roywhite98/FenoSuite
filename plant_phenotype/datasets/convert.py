@@ -24,17 +24,17 @@ from plant_phenotype.datasets.store import Dataset, DatasetError, DatasetStore, 
 CancelFn = Callable[[], bool]
 
 CONVERSIONS = {
-    "instance_to_semantic": "实例 → 语义（个体区分会丢失）",
-    "semantic_to_instance": "语义 → 实例候选（按连通域）",
+    "instance_to_semantic": "实例转语义",
+    "semantic_to_instance": "语义转实例候选",
 }
 EXPORT_ENCODINGS = {
-    "index": "类别编号（0、1、2…）",
-    "color": "彩色（按类别颜色）",
-    "binary": "二值 0/255（所有前景合并）",
+    "index": "类别编号",
+    "color": "类别颜色",
+    "binary": "合并前景为二值 0/255",
 }
 EXPORT_LAYOUTS = {
     "split_dir": "images / masks 分目录",
-    "same_dir": "同目录（原图 + *_mask.png）",
+    "same_dir": "同目录",
 }
 
 

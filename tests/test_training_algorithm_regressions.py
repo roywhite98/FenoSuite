@@ -168,7 +168,7 @@ class TestSchedulerContinuation(unittest.TestCase):
 
     def test_training_checkpoint_includes_scheduler_and_scaler(self):
         # Keep all temporary checkpoints in the authorized workspace.
-        scratch = _ROOT / "workspace" / "test_tmp"
+        scratch = _ROOT / "workspace" / "tmp" / "tests"
         scratch.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="training-regression-", dir=scratch) as temporary:
             cfg = {"model": {"name": "multi_task_seg"}, "loss": {},

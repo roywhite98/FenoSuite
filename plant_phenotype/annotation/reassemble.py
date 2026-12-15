@@ -8,6 +8,8 @@ from typing import Tuple, Optional
 import numpy as np
 from PIL import Image
 
+__all__ = ["reassemble_from_tiles"]
+
 
 def load_meta(tile_dir: Path) -> dict:
     with open(tile_dir / "meta.json", "r", encoding="utf-8") as f:

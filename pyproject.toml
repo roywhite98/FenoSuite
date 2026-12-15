@@ -19,3 +19,6 @@ include = ["plant_phenotype*"]
 
 [tool.setuptools.package-data]
 plant_phenotype = ["resources/configs/*.yaml", "resources/icons/*"]
+
+[tool.pytest.ini_options]
+cache_dir = "workspace/tmp/pytest-cache"

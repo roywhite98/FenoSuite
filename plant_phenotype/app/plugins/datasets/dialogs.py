@@ -2,6 +2,8 @@
 """数据集页使用的对话框：新建、导入（配对规则 + 像素值映射）、批量配对、映射编辑、随机划分。"""
 from __future__ import annotations
 
+from plant_phenotype.gui.i18n import tr, translate_ui
+
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
@@ -44,14 +46,14 @@ from plant_phenotype.gui.utils import browse_directory
 
 
 def _progress_dialog(parent: QWidget, title: str) -> tuple[QProgressDialog, callable]:
-    dlg = QProgressDialog(title, "取消", 0, 100, parent)
+    dlg = QProgressDialog(title, tr("取消"), 0, 100, parent)
     dlg.setWindowModality(Qt.WindowModality.WindowModal)
     dlg.setMinimumDuration(300)
 
     def progress(cur: int, total: int, msg: str) -> None:
         dlg.setMaximum(max(1, total))
         dlg.setValue(min(cur, max(1, total)))
-        dlg.setLabelText(f"{title}\n{msg}")
+        dlg.setLabelText(f"{title}\n{tr(msg)}")
         QApplication.processEvents()
 
     return dlg, progress
@@ -78,26 +80,24 @@ class NewDatasetDialog(QDialog):
         for key, label in TASK_TYPE_LABELS.items():
             self._type.addItem(label, key)
         form.addRow("分割类型:", self._type)
-        self._classes = QLineEdit("根")
-        self._classes.setToolTip("前景类别名称，用逗号分隔；背景（编号 0）自动添加")
+        self._classes = QLineEdit(tr("根"))
+        self._classes.setToolTip("多个类别用逗号分隔，背景编号为 0")
         form.addRow("前景类别:", self._classes)
-        hint = QLabel("类别按顺序编号为 1、2、3…；编号即语义掩码中保存的像素值。")
-        hint.setProperty("mdRole", "caption")
-        form.addRow(hint)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self._accept)
         btns.rejected.connect(self.reject)
         form.addRow(btns)
+        translate_ui(self)
 
     def _accept(self) -> None:
         if not self._name.text().strip():
-            QMessageBox.warning(self, "新建数据集", "请填写名称。")
+            QMessageBox.warning(self, tr("新建数据集"), tr("请填写名称。"))
             return
         self.accept()
 
     def values(self) -> tuple[str, str, list[LabelClass]]:
         names = [n.strip() for n in self._classes.text().replace("，", ",").split(",") if n.strip()]
-        classes = [LabelClass(0, "背景", default_color(0))]
+        classes = [LabelClass(0, tr("背景"), default_color(0))]
         classes += [LabelClass(i, n, default_color(i)) for i, n in enumerate(dict.fromkeys(names), start=1)]
         return self._name.text().strip(), self._type.currentData(), classes
 
@@ -134,7 +134,7 @@ class MappingTable(QTableWidget):
 
     def result(self) -> tuple[dict[str, int], list[LabelClass]]:
         mapping: dict[str, int] = {}
-        names: dict[int, str] = {BACKGROUND_ID: "背景"}
+        names: dict[int, str] = {BACKGROUND_ID: tr("背景")}
         colors: dict[int, tuple[int, int, int]] = {}
         for r in range(self.rowCount()):
             key = self.item(r, 0).text()
@@ -147,7 +147,7 @@ class MappingTable(QTableWidget):
                 colors[cid] = mask_io.parse_color_key(key)
         ids = sorted({BACKGROUND_ID, *mapping.values()})
         classes = [
-            LabelClass(cid, names.get(cid, f"类别{cid}"), colors.get(cid, default_color(cid))) for cid in ids
+            LabelClass(cid, names.get(cid, tr("类别{}", cid)), colors.get(cid, default_color(cid))) for cid in ids
         ]
         return mapping, classes
 
@@ -167,7 +167,7 @@ class ImportDialog(QDialog):
         row = QHBoxLayout()
         self._source = QLineEdit(source or "")
         row.addWidget(self._source, 1)
-        btn = QPushButton("浏览...")
+        btn = QPushButton("浏览")
         btn.clicked.connect(self._browse)
         row.addWidget(btn)
         form.addRow("源目录:", row)
@@ -198,10 +198,11 @@ class ImportDialog(QDialog):
         self._summary = QPlainTextEdit()
         self._summary.setReadOnly(True)
         self._summary.setMaximumHeight(110)
-        self._summary.setPlaceholderText("点击「扫描」查看配对结果")
+        self._summary.setPlaceholderText("配对结果")
         layout.addWidget(self._summary)
 
-        map_grp = QGroupBox("像素值 / 颜色 → 类别映射（编号相同即合并；编号 0 为背景）")
+        map_grp = QGroupBox("类别映射")
+        map_grp.setToolTip("编号 0 为背景，相同编号会合并。")
         map_ly = QVBoxLayout(map_grp)
         self._kind_label = QLabel("")
         self._kind_label.setProperty("mdRole", "caption")
@@ -215,16 +216,15 @@ class ImportDialog(QDialog):
         out.addRow("数据集名称:", self._name)
         self._status = QComboBox()
         self._status.addItem("已标注", "annotated")
-        self._status.addItem("预测/候选（需复核）", "predicted")
+        self._status.addItem("预测/候选", "predicted")
         out.addRow("掩码样本状态:", self._status)
-        self._include_unpaired = QCheckBox("同时导入没有掩码的原图（作为未标注样本）")
+        self._include_unpaired = QCheckBox("导入未标注图像")
         self._include_unpaired.setChecked(True)
         out.addRow(self._include_unpaired)
-        self._keep_splits = QCheckBox("保留源目录中的 train / val / test 划分")
+        self._keep_splits = QCheckBox("保留原有划分")
         self._keep_splits.setChecked(True)
         self._keep_splits.setEnabled(False)
-        self._keep_splits.setToolTip("扫描后若在路径中识别到 train / val / test（及 training、valid、validation、"
-                                     "testing）目录，导入后样本放入数据集对应的 train/、val/、test/ 子目录")
+        self._keep_splits.setToolTip("保留训练集、验证集和测试集")
         out.addRow(self._keep_splits)
         layout.addLayout(out)
 
@@ -233,9 +233,10 @@ class ImportDialog(QDialog):
         btns.accepted.connect(self._accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
+        translate_ui(self)
 
     def _browse(self) -> None:
-        path = browse_directory(self, "选择要导入的目录", "last_dir/dataset_import")
+        path = browse_directory(self, tr("选择要导入的目录"), "last_dir/dataset_import")
         if path:
             self._source.setText(path)
             if not self._name.text().strip():
@@ -254,14 +255,14 @@ class ImportDialog(QDialog):
     def _scan(self) -> None:
         src = Path(self._source.text().strip())
         if not src.is_dir():
-            QMessageBox.warning(self, "扫描", "请选择有效的源目录。")
+            QMessageBox.warning(self, tr("扫描"), tr("请选择有效的源目录。"))
             return
         try:
             result = discover_pairs(src, self._rules())
         except Exception as e:
-            QMessageBox.warning(self, "扫描失败", str(e))
+            QMessageBox.warning(self, tr("扫描失败"), str(e))
             return
-        dlg, progress = _progress_dialog(self, "统计掩码取值…")
+        dlg, progress = _progress_dialog(self, tr("统计掩码取值…"))
         try:
             scan = importer.scan_mask_values(result.masks, progress=progress, cancel=dlg.wasCanceled)
         except RuntimeError:
@@ -271,23 +272,26 @@ class ImportDialog(QDialog):
         mapping, classes = importer.suggest_mapping(scan)
         self._table.populate(scan.keys or {"0": {}, "255": {}}, mapping, classes)
         kind_text = {"binary": "二值掩码", "index": "类别编号掩码", "color": "彩色掩码"}[scan.kind]
-        self._kind_label.setText(
-            f"识别为：{kind_text}。导入后统一保存为类别编号图（PNG 无损），界面颜色可在标签管理中修改。"
-        )
+        self._kind_label.setText(tr(kind_text))
         splits = result.split_counts
         self._keep_splits.setEnabled(bool(splits))
-        split_line = ("划分: " + " · ".join(f"{split_label(k or None)} {splits[k]}"
+        split_line = (tr("划分: ") + " · ".join(f"{tr(split_label(k or None))} {splits[k]}"
                                              for k in (*SPLITS, "") if splits.get(k))
-                      if splits else "划分: 未识别到 train / val / test 子目录（导入后可在数据集页划分）")
+                      if splits else tr("未识别到划分"))
         lines = [
-            f"布局: {LAYOUT_LABELS.get(result.layout, result.layout)}",
-            f"原图 {len(result.pairs)} 张，已配对 {result.n_paired} 张，未配对原图 {len(result.pairs) - result.n_paired} 张，"
-            f"未匹配掩码 {len(result.orphan_masks)} 个",
+            tr("布局: {}", tr(LAYOUT_LABELS.get(result.layout, result.layout))),
+            tr(
+                "原图 {} 张，已配对 {} 张，未配对原图 {} 张，未匹配掩码 {} 个",
+                len(result.pairs),
+                result.n_paired,
+                len(result.pairs) - result.n_paired,
+                len(result.orphan_masks),
+            ),
             split_line,
         ]
-        lines += [f"冲突: {c}" for c in result.conflicts[:20]]
-        lines += [f"读取失败: {p}: {e}" for p, e in scan.errors[:20]]
-        lines += [f"未匹配掩码: {p}" for p in result.orphan_masks[:20]]
+        lines += [tr("冲突: {}", c) for c in result.conflicts[:20]]
+        lines += [tr("读取失败: {}: {}", p, e) for p, e in scan.errors[:20]]
+        lines += [tr("未匹配掩码: {}", p) for p in result.orphan_masks[:20]]
         self._summary.setPlainText("\n".join(lines))
         if not self._name.text().strip():
             self._name.setText(src.name)
@@ -299,7 +303,7 @@ class ImportDialog(QDialog):
             if not self._scanned:
                 return
         if not self._name.text().strip():
-            QMessageBox.warning(self, "导入", "请填写数据集名称。")
+            QMessageBox.warning(self, tr("导入"), tr("请填写数据集名称。"))
             return
         self.accept()
 
@@ -329,7 +333,7 @@ class PairMasksDialog(QDialog):
         row = QHBoxLayout()
         self._dir = QLineEdit()
         row.addWidget(self._dir, 1)
-        btn = QPushButton("浏览...")
+        btn = QPushButton("浏览")
         btn.clicked.connect(self._browse)
         row.addWidget(btn)
         form.addRow("掩码目录:", row)
@@ -341,7 +345,7 @@ class PairMasksDialog(QDialog):
         self._overwrite = QCheckBox("覆盖已有掩码的样本")
         form.addRow(self._overwrite)
         mapping_text = ", ".join(f"{k}→{v}" for k, v in sorted(dataset.meta.value_mapping.items()))
-        lbl = QLabel(f"使用数据集映射: {mapping_text or '（空）'}")
+        lbl = QLabel(tr("类别映射: {}", mapping_text or tr('无')))
         lbl.setWordWrap(True)
         lbl.setProperty("mdRole", "caption")
         form.addRow(lbl)
@@ -356,16 +360,17 @@ class PairMasksDialog(QDialog):
         btns.accepted.connect(self._accept)
         btns.rejected.connect(self.reject)
         form.addRow(btns)
+        translate_ui(self)
 
     def _browse(self) -> None:
-        path = browse_directory(self, "选择掩码目录", "last_dir/dataset_pair_masks")
+        path = browse_directory(self, tr("选择掩码目录"), "last_dir/dataset_pair_masks")
         if path:
             self._dir.setText(path)
 
     def _preview(self) -> bool:
         d = Path(self._dir.text().strip())
         if not d.is_dir():
-            QMessageBox.warning(self, "批量配对", "请选择有效的掩码目录。")
+            QMessageBox.warning(self, tr("批量配对"), tr("请选择有效的掩码目录。"))
             return False
         report = importer.pair_masks_from_dir(
             self._ds, d, self._suffix.text().strip(), self._recursive.isChecked(),
@@ -378,11 +383,10 @@ class PairMasksDialog(QDialog):
                 unknown |= set(mask_io.unique_keys(mask_io.read_raw_mask(p))) - set(self._ds.meta.value_mapping)
             except Exception:
                 continue
-        lines = [f"可配对 {report['matched']} 个样本；已有掩码而跳过 {report['skipped_annotated']} 个"]
+        lines = [tr("可配对 {} 个样本；已有掩码而跳过 {} 个", report['matched'], report['skipped_annotated'])]
         if unknown:
-            lines.append(f"⚠ 掩码中存在数据集映射未覆盖的值 {sorted(unknown)[:20]}，这些文件会配对失败；"
-                         "请先在标签页「编辑映射」中补充。")
-        lines += [f"冲突: {c}" for c in report["conflicts"][:20]]
+            lines.append(tr("⚠ 掩码中存在数据集映射未覆盖的值 {}，这些文件会配对失败；请先在标签页「编辑映射」中补充。", sorted(unknown)[:20]))
+        lines += [tr("冲突: {}", c) for c in report["conflicts"][:20]]
         lines += [f"{x['sample']} ← {Path(x['mask']).name}" for x in report.get("preview", [])[:50]]
         self._result.setPlainText("\n".join(lines))
         return True
@@ -405,15 +409,11 @@ class MappingEditDialog(QDialog):
 
     def __init__(self, dataset, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("编辑像素值 / 颜色映射")
+        self.setWindowTitle("编辑类别映射")
         self.resize(460, 420)
         self._ids = sorted(dataset.meta.class_ids)
         self._names = {c.id: c.name for c in dataset.meta.classes}
         layout = QVBoxLayout(self)
-        tip = QLabel("外部掩码中的像素值（如 255）或颜色（如 #ff0000）映射到类别编号。")
-        tip.setWordWrap(True)
-        tip.setProperty("mdRole", "caption")
-        layout.addWidget(tip)
         self._table = QTableWidget(0, 2)
         self._table.setHorizontalHeaderLabels(("源值 / 颜色", "类别"))
         self._table.horizontalHeader().setStretchLastSection(True)
@@ -434,6 +434,7 @@ class MappingEditDialog(QDialog):
         btns.accepted.connect(self._accept)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
+        translate_ui(self)
 
     def _add_row(self, key: str, cid: int) -> None:
         r = self._table.rowCount()
@@ -462,7 +463,7 @@ class MappingEditDialog(QDialog):
             ok = key.isdigit() or (key.startswith("#") and len(key) == 7 and
                                    all(ch in "0123456789abcdef" for ch in key[1:]))
             if not ok:
-                QMessageBox.warning(self, "映射", f"无效的源值: {key}（应为整数或 #rrggbb）")
+                QMessageBox.warning(self, tr("映射"), tr("源值 {} 无效，请输入整数或 #rrggbb。", key))
                 return
         self.accept()
 
@@ -487,14 +488,14 @@ class SplitDialog(QDialog):
             spin.setValue(self._DEFAULT_PERCENT[split])
             spin.valueChanged.connect(self._update_preview)
             self._percent[split] = spin
-            form.addRow(f"{split_label(split)} ({split}):", spin)
+            form.addRow(f"{split_label(split)}:", spin)
 
         self._scope = QComboBox()
         n_unsplit = sum(1 for s in dataset.samples if not s.split)
-        self._scope.addItem(f"全部样本（{len(dataset.samples)} 个，重新划分）", "all")
-        self._scope.addItem(f"仅未划分样本（{n_unsplit} 个，已划分的保持不变）", "unsplit")
+        self._scope.addItem(tr("重新划分全部 · {} 个", len(dataset.samples)), "all")
+        self._scope.addItem(tr("未划分 · {} 个", n_unsplit), "unsplit")
         if self._selected:
-            self._scope.addItem(f"仅选中样本（{len(self._selected)} 个）", "selected")
+            self._scope.addItem(tr("已选中 · {} 个", len(self._selected)), "selected")
         if dataset.has_splits and n_unsplit:
             self._scope.setCurrentIndex(1)
         self._scope.currentIndexChanged.connect(self._update_preview)
@@ -509,8 +510,7 @@ class SplitDialog(QDialog):
         self._preview = QLabel("")
         self._preview.setWordWrap(True)
         form.addRow(self._preview)
-        note = QLabel("按样本状态（已标注 / 预测 / 未标注）分层抽样，使各子集的已标注比例接近。"
-                      "原图与掩码会移动到数据集的 train/、val/、test/ 子目录。")
+        note = QLabel("原图与掩码将移至对应子目录。")
         note.setWordWrap(True)
         note.setProperty("mdRole", "caption")
         form.addRow(note)
@@ -520,6 +520,7 @@ class SplitDialog(QDialog):
         btns.accepted.connect(self._accept)
         btns.rejected.connect(self.reject)
         form.addRow(btns)
+        translate_ui(self)
         self._update_preview()
 
     def _ratios(self) -> dict[str, float]:
@@ -539,20 +540,20 @@ class SplitDialog(QDialog):
         ids = self._sample_ids()
         n = len(self._ds.samples) if ids is None else len(ids)
         if not ratios:
-            self._preview.setText("⚠ 请至少为一个子集设置大于 0 的比例。")
+            self._preview.setText(tr("⚠ 请至少为一个子集设置大于 0 的比例。"))
             return
         counts = allocate_counts(n, ratios)
-        warn = "" if total == 100 else f"（比例合计 {total:.0f}%，将按比例归一化）"
-        self._preview.setText("预计: " + " · ".join(
-            f"{split_label(k)} {counts.get(k, 0)}" for k in SPLITS) + warn)
+        warn = "" if total == 100 else tr(" · 合计 {:.0f}%，将归一化", total)
+        self._preview.setText(tr("预计: ") + " · ".join(
+            f"{tr(split_label(k))} {counts.get(k, 0)}" for k in SPLITS) + warn)
 
     def _accept(self) -> None:
         if not self._ratios():
-            QMessageBox.warning(self, "随机划分", "请至少为一个子集设置大于 0 的比例。")
+            QMessageBox.warning(self, tr("随机划分"), tr("请至少为一个子集设置大于 0 的比例。"))
             return
         ids = self._sample_ids()
         if ids is not None and not ids:
-            QMessageBox.information(self, "随机划分", "所选范围内没有样本。")
+            QMessageBox.information(self, tr("随机划分"), tr("所选范围内没有样本。"))
             return
         self.accept()
 

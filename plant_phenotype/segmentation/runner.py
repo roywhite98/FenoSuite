@@ -12,6 +12,7 @@ from plant_phenotype.image_io import load_image_uint8_rgb
 from plant_phenotype.segmentation.predict import (
     run_batch_prediction as _run_batch_prediction,
     ModelHolder,
+    _check_cancel,
     run_prediction,
 )
 
@@ -36,9 +37,11 @@ def run_single_preview(
     checkpoint_path: str,
     image_path: str,
     no_cuda: bool = False,
+    cancel: Callable[[], bool] | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """单张图像预测，用于预览。返回 (原图 RGB HWC, 二值 mask 0/255)。"""
     import torch
+    _check_cancel(cancel)
     device = torch.device("cuda" if torch.cuda.is_available() and not no_cuda else "cpu")
     model, cfg = ModelHolder.get(checkpoint_path, device)
     predict_cfg = cfg.get("predict", {})
@@ -53,7 +56,8 @@ def run_single_preview(
         patch_size = (p, p)
     else:
         patch_size = (512, 512)
-    mask = run_prediction(model, image_path, device, patch_size, threshold, remove_small)
+    mask = run_prediction(model, image_path, device, patch_size, threshold, remove_small, cancel=cancel)
+    _check_cancel(cancel)
     img_rgb = _load_image_rgb_uint8(image_path)
     return img_rgb, mask
 
@@ -67,6 +71,7 @@ def run_batch_prediction(
     no_cuda: bool = False,
     line_callback: Optional[Callable[[str], None]] = None,
     image_files: Optional[List[str]] = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> tuple[int, List[str]]:
     """
     对 image_dir 下所有图片（或 image_files 指定的文件）做语义分割，结果写入 output_dir/masks/。
@@ -82,4 +87,5 @@ def run_batch_prediction(
         no_cuda=no_cuda,
         line_callback=line_callback,
         image_files=image_files,
+        cancel=cancel,
     )

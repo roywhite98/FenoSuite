@@ -6,7 +6,9 @@ from uuid import uuid4
 
 import numpy as np
 
-from PyQt6.QtCore import Qt
+from plant_phenotype.gui.i18n import set_text, tr
+
+from PyQt6.QtCore import QSignalBlocker, Qt
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut, QImageReader, QWheelEvent
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
@@ -24,12 +26,6 @@ from .controller import RootVectorController
 
 
 _MODES = (("点选根系", "base"), ("选择根", "select"), ("编辑节点", "nodes"), ("校正交汇", "junction"))
-_MODE_HINTS = {
-    "base": "点选根系：点击根内任意位置即解析；完成后可继续点击下一株根。",
-    "select": "选择根：点击画布上的根，在右侧查看并编辑。",
-    "nodes": "编辑节点：先选中一条根，拖动节点修正位置。",
-    "junction": "校正交汇：点击橙色交汇点，在右侧选择接续解释并确认。",
-}
 
 
 class _NoWheelDoubleSpinBox(QDoubleSpinBox):
@@ -75,15 +71,11 @@ def _display(value, digits=2):
         return str(value)
 
 
-def build_root_phenotype_beta_tab(app, parent=None):
-    return RootPhenotypeBetaTab(parent=parent, platform_app=app)
-
-
 class RootPhenotypeBetaTab(QWidget):
     def __init__(self, parent=None, platform_app=None):
         super().__init__(parent)
         if platform_app is None:
-            raise ValueError("根系表型beta需要平台任务运行器")
+            raise ValueError(tr("根系表型beta需要平台任务运行器"))
         self._platform_app = platform_app
         self.facade = get_facade()
         self.controller = RootVectorController(platform_app, self)
@@ -101,7 +93,7 @@ class RootPhenotypeBetaTab(QWidget):
         self._build_ui()
         self.controller.documentChanged.connect(self._document_changed)
         self.controller.busyChanged.connect(self._busy_changed)
-        self.controller.statusChanged.connect(self.status.setText)
+        self.controller.statusChanged.connect(lambda message: set_text(self.status, message))
         self.controller.errorOccurred.connect(self._show_error)
         self.controller.historyChanged.connect(self._history_changed)
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self.controller.undo)
@@ -129,16 +121,9 @@ class RootPhenotypeBetaTab(QWidget):
         self.canvas.nodeSelected.connect(self._select_node)
         self.canvas.nodeMoved.connect(self._move_node)
         self.canvas.junctionSelected.connect(self._select_junction)
-        self.status = QLabel("选择掩码，然后点击根内任意位置。")
-        self.status.setWordWrap(True)
-        self.status.setProperty("mdRole", "status")
-        canvas_column = QWidget()
-        canvas_layout = QVBoxLayout(canvas_column)
-        canvas_layout.setContentsMargins(0, 0, 0, 0)
-        canvas_layout.addWidget(self.canvas, 1)
-        canvas_layout.addWidget(self.status)
 
         right_splitter = QSplitter(Qt.Orientation.Vertical)
+        right_splitter.setProperty("mdDensity", "compact")
         right_splitter.setChildrenCollapsible(False)
         self._class_combo = QComboBox()
         datasets = getattr(self._platform_app, "datasets", None)
@@ -150,8 +135,9 @@ class RootPhenotypeBetaTab(QWidget):
             self._dataset_panel = DatasetSamplePanel(
                 datasets, self,
                 sample_filter=lambda s: s.has_annotation,
-                empty_hint="当前数据集还没有带掩码的样本",
+                empty_hint="暂无带掩码的样本",
                 default_display="mask",
+                show_dataset_info=False,
             )
             self._dataset_panel.sampleSelected.connect(self._on_dataset_sample_selected)
             self._dataset_panel.displayModeChanged.connect(self._apply_dataset_view)
@@ -166,12 +152,13 @@ class RootPhenotypeBetaTab(QWidget):
             ds_wrap.setMinimumHeight(160)
             right_splitter.addWidget(ds_wrap)
         right_splitter.addWidget(self._build_results())
-        right_splitter.setSizes([240, 420] if datasets is not None else [660])
+        if datasets is not None:
+            right_splitter.setSizes([420, 240])
 
         inner_splitter = QSplitter(Qt.Orientation.Horizontal)
         inner_splitter.setChildrenCollapsible(False)
         inner_splitter.setHandleWidth(6)
-        inner_splitter.addWidget(canvas_column)
+        inner_splitter.addWidget(self.canvas)
         inner_splitter.addWidget(right_splitter)
         inner_splitter.setStretchFactor(0, 1)
         inner_splitter.setStretchFactor(1, 0)
@@ -184,6 +171,9 @@ class RootPhenotypeBetaTab(QWidget):
         content_layout.setSpacing(0)
         content_layout.addWidget(self._build_top_bar())
         content_layout.addWidget(inner_splitter, 1)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        content_layout.addWidget(self.status)
 
         outer_splitter = QSplitter(Qt.Orientation.Horizontal)
         outer_splitter.setChildrenCollapsible(False)
@@ -208,31 +198,20 @@ class RootPhenotypeBetaTab(QWidget):
         inp.setSpacing(6)
         self.mask_name = QLineEdit()
         self.mask_name.setReadOnly(True)
-        self.mask_name.setPlaceholderText("选择分割掩码，前景为非零像素")
         inp.addWidget(self.mask_name)
         file_grid = QGridLayout()
         file_grid.setSpacing(6)
         file_buttons = [
-            self._button("选择掩码...", self._choose_mask, None),
-            self._button("选择原图...", self._choose_original, None, "原图仅用于显示，尺寸须与掩码一致"),
-            self._button("打开文档...", self._open_document, None),
-            self._button("保存 JSON...", self._save_document, None),
+            self._button("选择掩码", self._choose_mask, None),
+            self._button("选择原图", self._choose_original, None, "原图仅用于显示，尺寸须与掩码一致"),
+            self._button("打开文档", self._open_document, None),
+            self._button("保存 JSON", self._save_document, None),
         ]
         self.save_btn = file_buttons[3]
         for i, button in enumerate(file_buttons):
             file_grid.addWidget(button, i // 2, i % 2)
         inp.addLayout(file_grid)
         side.addWidget(inputs)
-
-        usage = QGroupBox("操作说明")
-        use = QVBoxLayout(usage)
-        use.setContentsMargins(8, 10, 8, 8)
-        hint = QLabel("「点选根系」模式下点击根内任意位置（基部、中段或末梢）即开始解析；"
-                      "解析完成后可继续点击下一株根，结果自动合并。\n"
-                      "红色：主根；蓝色：一级侧根；紫色：更高级侧根；灰色虚线：待确认。")
-        hint.setWordWrap(True)
-        use.addWidget(hint)
-        side.addWidget(usage)
 
         repair = QGroupBox("解析参数")
         form = QFormLayout(repair)
@@ -242,13 +221,13 @@ class RootPhenotypeBetaTab(QWidget):
         self.gap_limit.setRange(0, 200)
         self.gap_limit.setValue(20)
         self.gap_limit.setSuffix(" px")
-        self.gap_limit.setToolTip('仅连接端点相向的短断口；0 表示关闭。过大可能连接相邻独立根。')
+        self.gap_limit.setToolTip('0 关闭连接，过大可能误连相邻根。')
         form.addRow("断根连接上限:", self.gap_limit)
         self.spur_limit = _NoWheelDoubleSpinBox()
         self.spur_limit.setRange(0, 100)
         self.spur_limit.setValue(5)
         self.spur_limit.setSuffix(" px")
-        self.spur_limit.setToolTip('删除不超过此长度的末端短枝；0 表示保留全部细侧根。')
+        self.spur_limit.setToolTip('0 保留全部细侧根')
         form.addRow("去毛刺长度:", self.spur_limit)
         for control in (self.gap_limit, self.spur_limit):
             control.valueChanged.connect(self._scale_input_changed)
@@ -261,7 +240,7 @@ class RootPhenotypeBetaTab(QWidget):
         self.scale = _NoWheelDoubleSpinBox()
         self.scale.setDecimals(8)
         self.scale.setRange(0, 10000)
-        self.scale.setSpecialValueText("未标定（px）")
+        self.scale.setSpecialValueText("未标定 · px")
         self.scale.setSuffix(" mm/px")
         self.scale.valueChanged.connect(self._scale_input_changed)
         exp.addWidget(self.scale)
@@ -300,7 +279,6 @@ class RootPhenotypeBetaTab(QWidget):
         self.mode = QComboBox()
         for text, key in _MODES:
             self.mode.addItem(text, key)
-        self.mode.setToolTip("点选根系：点击即解析；选择根：查看与编辑；编辑节点：拖动节点；校正交汇：确认接续方式")
         self.mode.currentIndexChanged.connect(self._mode_changed)
         top.addWidget(self.mode)
         self.remove_base_btn = self._button("撤销上次点选", self._remove_base, top,
@@ -310,8 +288,8 @@ class RootPhenotypeBetaTab(QWidget):
         self.cancel_btn = self._button("取消", self.controller.cancel, top)
         equalize_widths([self.remove_base_btn, self.analyze_btn])
         top.addWidget(_vline())
-        self.undo_btn = self._button("撤销", self.controller.undo, top, "撤销上一次编辑（Ctrl+Z）")
-        self.redo_btn = self._button("重做", self.controller.redo, top, "重做（Ctrl+Y）")
+        self.undo_btn = self._button("撤销", self.controller.undo, top, "Ctrl+Z")
+        self.redo_btn = self._button("重做", self.controller.redo, top, "Ctrl+Y")
         self.undo_btn.setEnabled(False)
         self.redo_btn.setEnabled(False)
         fit_btn = self._button("适应画面", lambda: self.canvas.fit_image(), top)
@@ -337,7 +315,7 @@ class RootPhenotypeBetaTab(QWidget):
         right = QVBoxLayout(wrap)
         right.setContentsMargins(8, 8, 8, 8)
         right.setSpacing(6)
-        self.overview = QLabel("尚未分析")
+        self.overview = QLabel("未分析")
         self.overview.setWordWrap(True)
         right.addWidget(self.overview)
         self.result_tabs = QTabWidget()
@@ -364,11 +342,8 @@ class RootPhenotypeBetaTab(QWidget):
         self.alternative_combo.currentIndexChanged.connect(self._alternative_changed)
         self.alternative_combo.activated.connect(lambda _: self.mode.setCurrentIndex(self.mode.findData('junction')))
         form.addRow("解释", self.alternative_combo)
-        self.decision_help = QLabel("选择交汇，画布将显示端口编号和候选接续。")
-        self.decision_help.setWordWrap(True)
-        form.addRow(self.decision_help)
         choices = QHBoxLayout()
-        self.resolve_btn = self._button("确认该解释", self._resolve, choices)
+        self.resolve_btn = self._button("确认选择", self._resolve, choices)
         self.defer_btn = self._button("暂不确定", self._defer, choices)
         form.addRow(choices)
         self.result_tabs.addTab(_scrolled(review), "交汇")
@@ -376,7 +351,7 @@ class RootPhenotypeBetaTab(QWidget):
 
         editing = QWidget()
         edits = QFormLayout(editing)
-        self.root_info = QLabel("请先选择一条根")
+        self.root_info = QLabel("未选根")
         self.root_info.setWordWrap(True)
         edits.addRow(self.root_info)
         self.node_combo = QComboBox()
@@ -389,6 +364,7 @@ class RootPhenotypeBetaTab(QWidget):
         diameter_row = QHBoxLayout()
         diameter_row.addWidget(self.diameter)
         self.diameter_btn = self._button("设置直径", self._set_diameter, diameter_row)
+        diameter_row.setAlignment(self.diameter_btn, Qt.AlignmentFlag.AlignVCenter)
         edits.addRow(diameter_row)
         self.parent_combo = QComboBox()
         self.parent_combo.currentIndexChanged.connect(self._parent_changed)
@@ -410,8 +386,8 @@ class RootPhenotypeBetaTab(QWidget):
         return wrap
 
     def _show_error(self, message):
-        self.status.setText(message)
-        QMessageBox.warning(self, "根系表型beta", message)
+        set_text(self.status, message)
+        QMessageBox.warning(self, tr("根系表型beta"), tr(message))
 
     def _history_changed(self, can_undo, can_redo):
         self.undo_btn.setEnabled(can_undo)
@@ -424,8 +400,6 @@ class RootPhenotypeBetaTab(QWidget):
             self.result_tabs.setCurrentIndex(2)
         elif mode == "nodes":
             self.result_tabs.setCurrentIndex(3)
-        if not self.controller.busy:
-            self.status.setText(_MODE_HINTS.get(mode, ""))
 
     def _busy_changed(self, busy):
         self._progress.setVisible(busy)
@@ -436,7 +410,7 @@ class RootPhenotypeBetaTab(QWidget):
         self.defer_btn.setEnabled(not busy and self._source_valid and self.junction_combo.count() > 0)
 
     def _choose_mask(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择根系掩码", "", "图像 (*.png *.tif *.tiff *.bmp *.jpg *.jpeg)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("选择根系掩码"), "", tr("图像 (*.png *.tif *.tiff *.bmp *.jpg *.jpeg)"))
         if path:
             try:
                 self._leave_dataset_mode()
@@ -475,7 +449,7 @@ class RootPhenotypeBetaTab(QWidget):
             mask_path = self._dataset_mask_file(ds, sample, self._class_combo.currentData())
             image_path = ds.abs(sample.image)
         except Exception as exc:
-            self._show_error(f"无法读取样本掩码: {exc}")
+            self._show_error(tr("无法读取样本掩码: {}", exc))
             return
         self._current_sample = (dataset_id, sample_id)
         try:
@@ -491,7 +465,7 @@ class RootPhenotypeBetaTab(QWidget):
             if (image_size.width(), image_size.height()) == (mask_size.width(), mask_size.height()):
                 self._original_path = str(image_path)
             else:
-                self.status.setText(f"已打开「{sample.image_name}」；原图尺寸与掩码不一致，只能显示掩码。")
+                set_text(self.status, "{} · 尺寸不符，仅显示掩码。", sample.image_name)
         self._apply_dataset_view()
 
     def _apply_dataset_view(self, _mode=None):
@@ -500,7 +474,7 @@ class RootPhenotypeBetaTab(QWidget):
         mode = self._dataset_panel.display_mode() if self._dataset_panel is not None else "mask"
         path = self._original_path if mode == "image" and self._original_path else self._mask_path
         if mode == "image" and not self._original_path:
-            self.status.setText("该样本没有可用原图，仍显示掩码。")
+            set_text(self.status, "该样本没有可用原图，仍显示掩码。")
         self._view_path = str(path)
         if mode == "image" and self._original_path:
             self.canvas.set_background(path)
@@ -517,7 +491,7 @@ class RootPhenotypeBetaTab(QWidget):
     def _dataset_mask_file(self, ds, sample, class_id):
         """单前景语义掩码直接使用；多类别或实例按所选类别导出二值掩码。"""
         if class_id is None:
-            raise ValueError("数据集未定义前景类别")
+            raise ValueError(tr("数据集未定义前景类别"))
         fg_ids = [c.id for c in ds.meta.foreground_classes]
         if ds.meta.task_type == "semantic" and sample.mask and fg_ids == [class_id]:
             path = ds.abs(sample.mask)
@@ -527,7 +501,7 @@ class RootPhenotypeBetaTab(QWidget):
         if sample.instances:
             masks = [m for rec, m in ds.instance_masks(sample) if rec.class_id == class_id]
             if not masks:
-                raise ValueError(f"该样本没有类别 {class_id} 的实例")
+                raise ValueError(tr("该样本没有类别 {} 的实例", class_id))
             fg = np.logical_or.reduce(masks)
         else:
             index = ds.load_index_mask(sample)
@@ -540,9 +514,9 @@ class RootPhenotypeBetaTab(QWidget):
 
     def load_mask(self, path):
         if not Path(path).is_file():
-            raise ValueError("掩码不存在")
+            raise ValueError(tr("掩码不存在"))
         if not QImageReader(str(path)).canRead():
-            raise ValueError("无法读取掩码图像")
+            raise ValueError(tr("无法读取掩码图像"))
         self.controller.reset()
         self._mask_path = str(path)
         self._original_path = None
@@ -554,10 +528,10 @@ class RootPhenotypeBetaTab(QWidget):
         self.canvas.set_base_marks([])
         self.mode.setCurrentIndex(0)
         self._busy_changed(False)
-        self.status.setText("请点击要识别的根，根内任意位置均可；解析完成后可继续点击下一株根。")
+        set_text(self.status, "待选根")
 
     def _choose_original(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择对应原图", "", "图像 (*.png *.tif *.tiff *.bmp *.jpg *.jpeg)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("选择对应原图"), "", tr("图像 (*.png *.tif *.tiff *.bmp *.jpg *.jpeg)"))
         if path:
             self.controller.cancel()
             reference = self.controller.document.source if self.controller.document is not None else None
@@ -565,11 +539,11 @@ class RootPhenotypeBetaTab(QWidget):
             mask_size = QImageReader(self._mask_path).size() if self._mask_path else None
             expected = (reference.width, reference.height) if reference else ((mask_size.width(), mask_size.height()) if mask_size is not None else None)
             if expected and (size.width(), size.height()) != expected:
-                self._show_error("原图尺寸必须与掩码一致")
+                self._show_error(tr("原图尺寸必须与掩码一致"))
                 return
             self._original_path = path
             self.canvas.set_background(path)
-            self.status.setText("已切换显示原图；重新分析后会保存原图引用。")
+            set_text(self.status, "已切换至原图")
 
     def _add_base(self, x, y):
         if self._mask_path is None:
@@ -577,13 +551,13 @@ class RootPhenotypeBetaTab(QWidget):
         mask = self._foreground_mask()
         col, row = round(x), round(y)
         if not (0 <= row < mask.shape[0] and 0 <= col < mask.shape[1]) or not mask[row, col]:
-            self.status.setText('请点击根内的前景区域，当前点击在背景上。')
+            set_text(self.status, "选点不在根系上")
             return
         self._base_marks.append({"id": "base-"+uuid4().hex[:12], "x": x, "y": y})
         self.canvas.set_base_marks(self._base_marks)
         self._analyze()
         if self.controller.busy:
-            self.status.setText(f"正在解析 {len(self._base_marks)} 个选点所在的根系…")
+            set_text(self.status, "正在解析 · {} 个选点", len(self._base_marks))
 
     def _foreground_mask(self):
         cache = getattr(self, "_mask_cache", None)
@@ -595,7 +569,7 @@ class RootPhenotypeBetaTab(QWidget):
 
     def _remove_base(self):
         if not self._base_marks:
-            self.status.setText("当前没有选点。")
+            set_text(self.status, "当前没有选点。")
             return
         self._base_marks.pop()
         self.canvas.set_base_marks(self._base_marks)
@@ -604,17 +578,49 @@ class RootPhenotypeBetaTab(QWidget):
             return
         self.controller.reset()
         self._busy_changed(False)
-        self.status.setText("已撤销全部选点；请点击根所在位置。")
+        set_text(self.status, "已撤销全部选点")
 
     def _analyze(self):
         if not self._base_marks:
-            self.status.setText('请先点击根内任意位置。')
+            set_text(self.status, "请先选根。")
             return
         if self._mask_path:
             self.controller.analyze(self._mask_path, [], self._original_path,
                 selection_points=list(self._base_marks),
                 config={"mm_per_pixel": self.scale.value() or None,
                         "connect_gap_px": self.gap_limit.value(), "spur_length_px": self.spur_limit.value()})
+
+    @staticmethod
+    def _order_label(order):
+        if order is None:
+            return tr("待归属")
+        return tr("主根") if order == 0 else tr("{}级侧根", order)
+
+    def _update_root_info(self, root):
+        direction = tr(_STATE.get(root.direction, root.direction))
+        completeness = tr(_STATE.get(root.completeness, root.completeness))
+        self.root_info.setText(f"{root.id}\n{direction} · {completeness}")
+
+    def retranslate_data(self):
+        doc = self.controller.document
+        if doc is None:
+            return
+        unit = "mm" if doc.source.mm_per_pixel else "px"
+        self.tree.headerItem().setToolTip(2, tr("长度 {}", unit))
+        self.tree.headerItem().setToolTip(3, tr("平均直径 {}", unit))
+        for root in doc.roots:
+            item = self._tree_items[root.id]
+            item.setText(1, self._order_label(doc.root_order(root.id)))
+            item.setText(4, tr(_STATE.get(root.review_state, root.review_state)))
+            if root.id == self._selected_root_id:
+                self._update_root_info(root)
+        with QSignalBlocker(self.junction_combo):
+            for i, d in enumerate(doc.junction_decisions):
+                self.junction_combo.setItemText(i, tr("交汇 {} · {}", i + 1, tr(_STATE.get(d.state, d.state))))
+                if d.id == self.junction_combo.currentData():
+                    for j, alt in enumerate(d.alternatives):
+                        self.alternative_combo.setItemText(j, self._alternative_label(d, alt))
+        self._populate_summary(self._tables["summary"])
 
     def _document_changed(self, document):
         self._updating = True
@@ -636,8 +642,8 @@ class RootPhenotypeBetaTab(QWidget):
         self._tables = {}
         if document is None:
             self._selected_root_id = None
-            self.overview.setText("尚未分析")
-            self.root_info.setText("请先选择一条根")
+            set_text(self.overview, "未分析")
+            set_text(self.root_info, "未选根")
             self._updating = False
             self._selection_enabled(False)
             return
@@ -650,15 +656,14 @@ class RootPhenotypeBetaTab(QWidget):
         self.spur_limit.setValue(document.config.spur_length_px)
         rows = {row["root_id"]: row for row in self._tables["roots"].to_dict("records")}
         unit = "mm" if document.source.mm_per_pixel else "px"
-        self.tree.setHeaderLabels(["根", "级次", "长度", "直径", "状态"])
-        self.tree.headerItem().setToolTip(2, f"长度（{unit}）")
-        self.tree.headerItem().setToolTip(3, f"平均直径（{unit}）")
+        self.tree.headerItem().setToolTip(2, tr("长度 {}", unit))
+        self.tree.headerItem().setToolTip(3, tr("平均直径 {}", unit))
         for index, root in enumerate(document.roots):
             row = rows.get(root.id, {})
             order = document.root_order(root.id)
-            label = "主根" if order == 0 else (f"{order}级侧根" if order is not None else "待归属")
+            label = self._order_label(order)
             item = QTreeWidgetItem([f"R{index+1}", label, _display(row.get("length_"+unit)),
-                _display(row.get("mean_diameter_"+unit)), _STATE.get(root.review_state, root.review_state)])
+                _display(row.get("mean_diameter_"+unit)), tr(_STATE.get(root.review_state, root.review_state))])
             item.setData(0, Qt.ItemDataRole.UserRole, root.id)
             item.setToolTip(0, root.id)
             item.setForeground(0, QColor(self.facade.vector_root_color(root.id, document)))
@@ -674,23 +679,32 @@ class RootPhenotypeBetaTab(QWidget):
         for column in range(self.tree.columnCount()):
             self.tree.resizeColumnToContents(column)
         for index, d in enumerate(document.junction_decisions, 1):
-            self.junction_combo.addItem(f"交汇 {index} · {_STATE.get(d.state, d.state)}", d.id)
+            self.junction_combo.addItem(tr("交汇 {} · {}", index, tr(_STATE.get(d.state, d.state))), d.id)
         pending = sum(d.state != "accepted" for d in document.junction_decisions)
         unresolved = sum(document.root_order(r.id) is None for r in document.roots)
         primary = sum(document.root_order(r.id) == 0 for r in document.roots)
         lateral = len(document.roots)-unresolved-primary
-        self.overview.setText(f"主根 {primary} 条 · 侧根 {lateral} 条 · 待归属 {unresolved} 段\n{pending} 处交汇待确认 · 单位 {unit}")
+        set_text(
+            self.overview,
+            "主根 {} 条 · 侧根 {} 条 · 待归属 {} 段\n{} 处交汇待确认 · 单位 {}",
+            primary,
+            lateral,
+            unresolved,
+            pending,
+            unit,
+        )
         self._populate_summary(self._tables["summary"])
         self._updating = False
         selected = self._selected_root_id if self._selected_root_id in self._tree_items else next(iter(self._tree_items), None)
         self._select_root(selected)
         self._junction_changed()
         self._busy_changed(self.controller.busy)
-        messages = list(document.diagnostics[:3])
-        if self.mode.currentData() == "base" and self._base_marks:
-            messages.insert(0, f"解析完成（{len(self._base_marks)} 个选点），可继续点击下一株根追加分析")
-        if messages:
-            self.status.setText("；".join(messages))
+        if document.diagnostics:
+            set_text(self.status, "分析提示 {} 条", len(document.diagnostics))
+        elif self.mode.currentData() == "base" and self._base_marks:
+            set_text(self.status, "解析完成 · {} 个选点", len(self._base_marks))
+        else:
+            self.status.clear()
         self.status.setToolTip("\n".join(document.diagnostics))
 
     def _populate_summary(self, table):
@@ -704,16 +718,21 @@ class RootPhenotypeBetaTab(QWidget):
         self.summary.setRowCount(len(table))
         labels = {"scope": "范围", "order": "级次", "review_state": "状态", "completeness": "完整性",
                   "root_count": "已归属根数", "unassigned_count": "待归属段数",
-                  "known_root_length_px": f"已归属长度({unit})", "mean_root_length_px": f"平均根长({unit})",
-                  "mean_diameter_px": f"几何均径({unit})", "diameter_coverage": "直径覆盖率"}
-        self.summary.setHorizontalHeaderLabels([labels[c] for c in columns])
+                  "known_root_length_px": tr("已归属长度 {}", unit), "mean_root_length_px": tr("平均根长 {}", unit),
+                  "mean_diameter_px": tr("几何均径 {}", unit), "diameter_coverage": tr("直径覆盖率")}
+        self.summary.setHorizontalHeaderLabels([tr(labels[c]) for c in columns])
         for r, row in enumerate(table.to_dict("records")):
             for c, key in enumerate(columns):
                 value = row[key]
                 if key == "scope":
-                    text = "全部" if value == "all" else "分组"
+                    text = tr("全部") if value == "all" else tr("分组")
                 elif key == "order":
-                    text = "—" if row.get("scope") == "all" else ("待归属" if value is None or value != value else ("主轴" if value == 0 else f"{int(value)}级侧根"))
+                    if row.get("scope") == "all":
+                        text = "—"
+                    elif value is None or value != value:
+                        text = tr("待归属")
+                    else:
+                        text = tr("主轴") if value == 0 else tr("{}级侧根", int(value))
                 elif key.endswith("_px"):
                     text = _display(value * scale if scale and value is not None else value)
                 elif key.endswith("_count"):
@@ -721,10 +740,10 @@ class RootPhenotypeBetaTab(QWidget):
                 elif key == "diameter_coverage":
                     text = _display(value * 100, 1)+"%"
                 else:
-                    text = _STATE.get(str(value), "—" if value is None else str(value))
+                    text = tr(_STATE.get(str(value), "—" if value is None else str(value)))
                 item = QTableWidgetItem(text)
                 if key == "mean_diameter_px":
-                    item.setToolTip("当前分组全部可见矢量几何的有效直径，包含待归属片段；按有效测量长度加权")
+                    item.setToolTip(tr("当前分组全部可见矢量几何的有效直径，包含待归属片段；按有效测量长度加权"))
                 self.summary.setItem(r, c, item)
         self.summary.resizeColumnsToContents()
 
@@ -752,14 +771,14 @@ class RootPhenotypeBetaTab(QWidget):
         self.canvas.select_root(root_id)
         self.node_combo.clear()
         for i, node in enumerate(root.nodes):
-            self.node_combo.addItem(f"{i+1}: ({node.x:.1f}, {node.y:.1f})", node.id)
+            self.node_combo.addItem(f"{i+1} · {node.x:.1f}, {node.y:.1f}", node.id)
         self.parent_combo.clear()
         for i, parent in enumerate(doc.roots):
             if parent.id != root_id:
                 self.parent_combo.addItem(f"R{i+1} · {parent.id[:12]}", parent.id)
         if root.parent_attachment:
             self.parent_combo.setCurrentIndex(self.parent_combo.findData(root.parent_attachment.parent_root_id))
-        self.root_info.setText(f"{root_id}\n{_STATE.get(root.direction, root.direction)} · {_STATE.get(root.completeness, root.completeness)}")
+        self._update_root_info(root)
         self._updating = False
         self._parent_changed()
         if root.parent_attachment:
@@ -773,7 +792,7 @@ class RootPhenotypeBetaTab(QWidget):
         node = next((n for n in root.nodes if n.id == self.node_combo.currentData()), None)
         if node:
             self.diameter.setValue(node.diameter_px or .01)
-            self.diameter.setToolTip("直径缺失；设置后记为人工测量" if node.diameter_px is None else node.diameter_source)
+            self.diameter.setToolTip(tr("直径缺失；设置后记为人工测量") if node.diameter_px is None else node.diameter_source)
             self.canvas.selected_node_id = node.id
             self.canvas._redraw()
 
@@ -798,7 +817,7 @@ class RootPhenotypeBetaTab(QWidget):
         if doc is not None and self.parent_combo.currentData():
             parent = doc.root_by_id(self.parent_combo.currentData())
             for i, node in enumerate(parent.nodes):
-                self.parent_node_combo.addItem(f"{i+1}: ({node.x:.1f}, {node.y:.1f})", node.id)
+                self.parent_node_combo.addItem(f"{i+1} · {node.x:.1f}, {node.y:.1f}", node.id)
 
     def _reparent(self):
         if self._selected_root_id and self.parent_node_combo.currentData():
@@ -819,12 +838,19 @@ class RootPhenotypeBetaTab(QWidget):
     def _scale_input_changed(self):
         if not self._updating and self.controller.busy:
             self.controller.cancel()
-            self.status.setText("分析参数已改变，已取消旧任务；请重新解析或应用标定。")
+            set_text(self.status, "参数已更改，原任务已取消。")
 
     def _select_junction(self, junction_id):
         self.result_tabs.setCurrentIndex(2)
         self.junction_combo.setCurrentIndex(self.junction_combo.findData(junction_id))
         self._junction_changed()
+
+    @staticmethod
+    def _alternative_label(decision, alt):
+        ports = {p: str(i + 1) for i, p in enumerate(decision.port_ids)}
+        pairs = ", ".join("↔".join(ports.get(p, p) for p in pair) for pair in alt.pairs)
+        kinds = {"branch": "分叉", "crossing": "穿越", "continuation": "同根接续", "stop": "停止接续"}
+        return tr("{} {} · 代价 {:.3f}", tr(kinds.get(alt.kind, alt.kind)), pairs, alt.cost)
 
     def _junction_changed(self, *_):
         if self._updating:
@@ -836,10 +862,7 @@ class RootPhenotypeBetaTab(QWidget):
         decision = next((d for d in doc.junction_decisions if d.id == junction_id), None) if doc else None
         if decision:
             for alt in decision.alternatives:
-                ports = {p: str(i+1) for i, p in enumerate(decision.port_ids)}
-                pairs = "、".join("↔".join(ports.get(p, p) for p in pair) for pair in alt.pairs)
-                kind = {"branch": "分叉", "crossing": "穿越", "continuation": "同根接续", "stop": "停止接续"}.get(alt.kind, alt.kind)
-                self.alternative_combo.addItem(f"{kind} {pairs} · 代价 {alt.cost:.3f}", alt.id)
+                self.alternative_combo.addItem(self._alternative_label(decision, alt), alt.id)
             if decision.chosen:
                 self.alternative_combo.setCurrentIndex(self.alternative_combo.findData(decision.chosen))
         self.alternative_combo.blockSignals(False)
@@ -854,16 +877,6 @@ class RootPhenotypeBetaTab(QWidget):
         decision = next((d for d in doc.junction_decisions if d.id == jid), None) if doc else None
         alt = next((a for a in decision.alternatives if a.id == aid), None) if decision else None
         self.canvas.highlight_junction(jid, alt.pairs if alt else None)
-        if alt is not None:
-            numbers = {pid: str(i+1) for i, pid in enumerate(decision.port_ids)}
-            pairs = "；".join(" ↔ ".join(numbers[p] for p in pair) for pair in alt.pairs)
-            explanation = {"crossing": "两组根分别穿越，不建立父子关系。",
-                           "branch": "所选两段延续同一条根，其余侧支附着于父根。",
-                           "continuation": "所选两段延续为同一条根。",
-                           "stop": "在此停止追踪，保留未解析部分。"}.get(alt.kind, "")
-            self.decision_help.setText((f"端口 {pairs}。" if pairs else "") + explanation)
-        else:
-            self.decision_help.setText("暂无交汇需要选择。")
 
     def _resolve(self):
         jid, aid = self.junction_combo.currentData(), self.alternative_combo.currentData()
@@ -880,7 +893,7 @@ class RootPhenotypeBetaTab(QWidget):
         self.canvas._redraw()
 
     def _open_document(self):
-        path, _ = QFileDialog.getOpenFileName(self, "打开矢量根系文档", "", "根系文档 (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("打开矢量根系文档"), "", tr("根系文档 (*.json)"))
         if path:
             try:
                 self.load_document(path)
@@ -891,7 +904,7 @@ class RootPhenotypeBetaTab(QWidget):
         doc = self.facade.load_vector_document(path)
         self._mask_path = doc.source.mask_path if doc.source.mask_path and Path(doc.source.mask_path).is_file() else None
         self._original_path = doc.source.image_path if doc.source.image_path and Path(doc.source.image_path).is_file() else None
-        self.mask_name.setText(doc.source.mask_path or "矢量文档（无源掩码）")
+        self.mask_name.setText(doc.source.mask_path or tr("矢量文档"))
         background = self._original_path or self._mask_path
         if background:
             size = QImageReader(background).size()
@@ -901,19 +914,19 @@ class RootPhenotypeBetaTab(QWidget):
         self.controller.load_document(doc)
         self.canvas.fit_image()
         if not self._mask_path:
-            self.status.setText("源掩码不可用；仍可查看、编辑和导出已保存的矢量结果。")
+            set_text(self.status, "源掩码不可用，已加载矢量结果。")
         elif not self._source_valid:
-            self.status.setText("源掩码与文档哈希不一致；接续校正已停用，请重新分析。现有矢量仍可编辑和导出。")
+            set_text(self.status, "源掩码已变化，接续校正已停用。")
         self._busy_changed(False)
 
     def _save_document(self):
         if self.controller.document is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "保存矢量根系文档", "root_vectors.json", "根系文档 (*.json)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("保存矢量根系文档"), "root_vectors.json", tr("根系文档 (*.json)"))
         if path:
             try:
                 self.facade.save_vector_document(self.controller.document, path)
-                self.status.setText(f"已保存：{path}")
+                set_text(self.status, "已保存：{}", path)
             except Exception as exc:
                 self._show_error(str(exc))
 
@@ -921,7 +934,7 @@ class RootPhenotypeBetaTab(QWidget):
         doc = self.controller.document
         if doc is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "导出根系结果", f"root_vectors.{extension}", f"{extension.upper()} (*.{extension})")
+        path, _ = QFileDialog.getSaveFileName(self, tr("导出根系结果"), f"root_vectors.{extension}", f"{extension.upper()} (*.{extension})")
         if not path:
             return
         if not Path(path).suffix:
@@ -933,6 +946,6 @@ class RootPhenotypeBetaTab(QWidget):
                 self.facade.export_vector_svg(doc, path)
             else:
                 self.canvas.export_png(path)
-            self.status.setText(f"已导出：{path}")
+            set_text(self.status, "已导出：{}", path)
         except Exception as exc:
             self._show_error(str(exc))

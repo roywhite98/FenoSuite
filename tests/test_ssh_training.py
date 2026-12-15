@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
@@ -18,7 +18,7 @@ if str(_ROOT) not in sys.path:
 from plant_phenotype.app.plugin_api import PlatformApp  # noqa: E402
 from plant_phenotype.app.plugins.training.tools import SSHTrainTool, _ssh_target  # noqa: E402
 from plant_phenotype.app.task_models import CancelToken  # noqa: E402
-from plant_phenotype.training.bundle import build_bundle_zip, collect_module_files  # noqa: E402
+from plant_phenotype.training.bundle import build_bundle_zip, collect_module_files, pack_directory_to_zip  # noqa: E402
 from plant_phenotype.training.ssh_client import _LogTail, parse_ssh_address  # noqa: E402
 
 
@@ -69,13 +69,26 @@ class TestParseSSHAddress(unittest.TestCase):
 
 
 class TestBundle(unittest.TestCase):
+    def test_ssh_data_archive_preserves_relative_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "数据"
+            (data / "images").mkdir(parents=True)
+            (data / "images" / "a.png").write_bytes(b"image")
+            (data / "dataset.json").write_text("{}", encoding="utf-8")
+            archive = pack_directory_to_zip(data, Path(td) / "data.zip")
+            with zipfile.ZipFile(archive) as zf:
+                self.assertEqual(set(zf.namelist()), {"images/a.png", "dataset.json"})
+                self.assertEqual(zf.read("images/a.png"), b"image")
+
     def test_closure_is_minimal(self) -> None:
         rel = {f.relative_to(_ROOT).as_posix() for f in collect_module_files()}
         self.assertIn("plant_phenotype/__init__.py", rel)
         self.assertIn("plant_phenotype/training/train.py", rel)
+        self.assertIn("plant_phenotype/training/dataset.py", rel)
+        self.assertNotIn("plant_phenotype/training/server.py", rel)
         self.assertIn("plant_phenotype/models/build_model.py", rel)
         for prefix in ("plant_phenotype/gui/", "plant_phenotype/app/", "plant_phenotype/annotation/",
-                       "plant_phenotype/root_phenotype/", "plant_phenotype/server/"):
+                       "plant_phenotype/root_phenotype/"):
             self.assertFalse(any(r.startswith(prefix) for r in rel), prefix)
 
     @unittest.skipUnless(importlib.util.find_spec("torch") and importlib.util.find_spec("albumentations"),
@@ -137,6 +150,70 @@ class TestLogTail(unittest.TestCase):
 
 
 class TestSSHTrainTool(unittest.TestCase):
+    def test_stop_during_launch_requires_remote_confirmation(self) -> None:
+        from plant_phenotype.training import ssh_client as ssh
+
+        for reply, confirmed in [((0, "STOP_CONFIRMED\n"), True), ((0, ""), False), ((1, "still running"), False)]:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as td:
+                cfg = Path(td) / "config.yaml"
+                cfg.write_text("train: {}\n", encoding="utf-8")
+                client = MagicMock()
+                token = CancelToken()
+                reporter = _Reporter()
+                stop_commands = []
+
+                def remote(_client, command, *, stdin_text=None, **kwargs):
+                    if "nohup setsid" in command:
+                        token.cancel()  # Stop arrives before the first log is read.
+                    if stdin_text == ssh._STOP_SCRIPT:
+                        stop_commands.append(command)
+                        return reply
+                    return 0, ""
+
+                inputs = {"ssh_address": "example.org", "remote_dir": "/cloud/jobs test",
+                          "config_path": str(cfg), "data_root": td, "save_dir": td}
+                with (
+                    patch.object(ssh, "connect", return_value=client),
+                    patch.object(ssh, "prepare_remote_env"),
+                    patch.object(ssh, "_run", side_effect=remote),
+                    self.assertRaisesRegex(RuntimeError, "^cancelled$" if confirmed else "无法确认远端训练已停止"),
+                ):
+                    SSHTrainTool().run(inputs, PlatformApp().context, reporter, token)
+                self.assertEqual(len(stop_commands), 1)
+                self.assertTrue(stop_commands[0].startswith("cd '/cloud/jobs test/jobs/"))
+                self.assertFalse(any("未能终止" in line for line in reporter.logs))
+                confirmations = [line for line in reporter.logs if "远端训练已停止" in line]
+                self.assertEqual(len(confirmations), int(confirmed))
+                if confirmed:
+                    self.assertTrue(confirmations[0].endswith("/output"))
+                client.close.assert_called_once()
+
+    def test_stop_script_checks_group_and_refuses_stale_pid(self) -> None:
+        from plant_phenotype.training.ssh_client import _STOP_SCRIPT
+
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(Path, "stat", return_value=MagicMock(st_size=4)),
+            patch.object(Path, "read_text", return_value="1234"),
+            patch("os.getsid", return_value=1234, create=True),
+            patch("os.getpgid", return_value=1234, create=True),
+            patch("os.path.samefile", return_value=False) as same_dir,
+            patch("os.killpg", create=True) as terminate,
+            patch("subprocess.check_output", return_value="1234 Sl\n1234 Z\n") as ps,
+            patch("time.sleep"),
+            patch("builtins.print") as output,
+        ):
+            with self.assertRaisesRegex(SystemExit, "does not belong"):
+                exec(_STOP_SCRIPT, {})
+            terminate.assert_not_called()
+            same_dir.return_value = True
+            with self.assertRaisesRegex(SystemExit, "still running"):
+                exec(_STOP_SCRIPT, {})
+            output.assert_not_called()
+            ps.side_effect = ["1234 Sl\n1234 Z\n", "1234 Z\n5678 R\n"]
+            exec(_STOP_SCRIPT, {})
+            output.assert_called_once_with("STOP_CONFIRMED")
+
     def test_run_mocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)

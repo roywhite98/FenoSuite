@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """远端训练最小代码包：按导入闭包收集训练所需的源码，无需在服务器上部署整个项目。
 
-命令行导出（例如供 HTTP 训练服务手动部署）::
+命令行导出::
 
     python -m plant_phenotype.training.bundle -o fenosuite_train.zip
-    python -m plant_phenotype.training.bundle --server -o fenosuite_server.zip
 """
 from __future__ import annotations
 
@@ -21,7 +20,6 @@ TRAIN_ENTRY_MODULES = (
     "plant_phenotype.training.train",
     "plant_phenotype.training.visualize",
 )
-SERVER_ENTRY_MODULES = TRAIN_ENTRY_MODULES + ("plant_phenotype.server.app",)
 
 
 def _module_file(module: str) -> Path | None:
@@ -73,25 +71,30 @@ def collect_module_files(entry_modules: Iterable[str] = TRAIN_ENTRY_MODULES) -> 
 def build_bundle_zip(
     dest: str | Path,
     entry_modules: Iterable[str] = TRAIN_ENTRY_MODULES,
-    extra_files: Iterable[Path] = (),
 ) -> Path:
     """把最小代码包写入 zip，包内保持 `plant_phenotype/...` 相对结构。"""
     dest = Path(dest)
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in [*collect_module_files(entry_modules), *extra_files]:
+        for f in collect_module_files(entry_modules):
             z.write(f, f.relative_to(REPO_ROOT).as_posix())
+    return dest
+
+
+def pack_directory_to_zip(data_root: str | Path, dest: Path) -> Path:
+    """打包 SSH 训练数据，保留相对于数据根目录的路径。"""
+    root = Path(data_root)
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+        for path in root.rglob("*"):
+            if path.is_file() and path != dest:
+                z.write(path, path.relative_to(root))
     return dest
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="导出远端训练所需的最小代码包")
     parser.add_argument("-o", "--output", default="fenosuite_train.zip")
-    parser.add_argument("--server", action="store_true", help="同时包含 HTTP 训练服务（run_server.py）")
     args = parser.parse_args()
-    if args.server:
-        out = build_bundle_zip(args.output, SERVER_ENTRY_MODULES, [REPO_ROOT / "run_server.py"])
-    else:
-        out = build_bundle_zip(args.output)
+    out = build_bundle_zip(args.output)
     with zipfile.ZipFile(out) as z:
         n = len(z.namelist())
     print(f"已导出 {n} 个文件到 {out.resolve()}")

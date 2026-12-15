@@ -168,7 +168,6 @@ class QtTaskRunner(QObject):
                 st.error = result.error
                 st.message = result.message or st.message
                 self.task_state_changed.emit(st)
-            self._cleanup(tid)
 
         def on_fail(tid: str, err: str) -> None:
             st = self._tasks.get(tid)
@@ -177,10 +176,11 @@ class QtTaskRunner(QObject):
                 st.error = err
                 st.message = err[:200]
                 self.task_state_changed.emit(st)
-            self._cleanup(tid)
 
         worker.finished_result.connect(on_done)
         worker.failed.connect(on_fail)
+        # 结果信号在 run() 返回前发出，必须等线程真正结束后再释放引用。
+        worker.finished.connect(lambda: self._cleanup(task_id))
         worker.finished.connect(worker.deleteLater)
 
         st = self._tasks[task_id]

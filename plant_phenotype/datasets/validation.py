@@ -16,8 +16,8 @@ from plant_phenotype.datasets.store import Dataset, ProgressFn
 ISSUE_LABELS = {
     "missing_image": "原图缺失",
     "missing_mask": "掩码缺失",
-    "duplicate_image": "重复配对（原图）",
-    "duplicate_mask": "重复配对（掩码）",
+    "duplicate_image": "原图重复配对",
+    "duplicate_mask": "掩码重复配对",
     "size_mismatch": "尺寸不一致",
     "unknown_label": "未知标签",
     "lossy_mask": "有损掩码格式",
@@ -102,7 +102,7 @@ def validate_dataset(ds: Dataset, check_pixels: bool = True, progress: ProgressF
             if img_size is not None and (mw, mh) != img_size:
                 issues.append(Issue(
                     "error", "size_mismatch",
-                    f"尺寸不一致: 原图 {img_size[0]}×{img_size[1]}，掩码 {mw}×{mh}（{rel}）", s.id,
+                    f"尺寸不一致: 原图 {img_size[0]}×{img_size[1]}，掩码 {mw}×{mh} · {rel}", s.id,
                 ))
             if check_pixels and rel == s.mask:
                 try:

@@ -74,72 +74,6 @@ class LocalTrainTool:
         return ToolResult(status="success", message="训练完成")
 
 
-class RemoteTrainTool:
-    spec = ToolSpec(
-        id="training.remote_train",
-        name="远程训练",
-        category="training",
-        description="打包数据并提交至远程训练服务执行模型训练",
-        input_schema={
-            "type": "object",
-            "required": ["base_url", "config_path", "data_root"],
-            "properties": {
-                "base_url": {"type": "string"},
-                "config_path": {"type": "string"},
-                "data_root": {"type": "string"},
-                "poll_interval": {"type": "number", "default": 2.0},
-            },
-        },
-        output_schema={"type": "object"},
-        long_running=True,
-        result_viewer="log",
-    )
-
-    def validate(self, inputs: dict, context: DataContext) -> None:
-        base_url = str(inputs.get("base_url", "")).strip()
-        if not base_url:
-            raise ValueError("缺少远程服务地址 base_url")
-        cfg = str(inputs.get("config_path", "")).strip()
-        if not cfg:
-            raise ValueError("缺少 config_path")
-        if not Path(cfg).is_file():
-            raise ValueError(f"配置文件不存在: {cfg}")
-        data_root = str(inputs.get("data_root", "")).strip()
-        if not data_root:
-            raise ValueError("远程训练必须指定 data_root（将打包上传）")
-        if not Path(data_root).is_dir():
-            raise ValueError(f"数据目录不存在: {data_root}")
-        if is_dataset_dir(data_root):
-            binary_training_pairs(data_root)
-
-    def run(
-        self,
-        inputs: dict,
-        context: DataContext,
-        reporter,
-        cancel: CancelToken,
-    ) -> ToolResult:
-        cancel.raise_if_cancelled()
-
-        def line_cb(line: str) -> None:
-            reporter.log(line)
-            cancel.raise_if_cancelled()
-
-        job_id = get_facade().run_remote(
-            base_url=str(inputs["base_url"]),
-            config_path=str(inputs["config_path"]),
-            data_root=str(inputs["data_root"]),
-            poll_interval=float(inputs.get("poll_interval", 2.0)),
-            line_callback=line_cb,
-            should_cancel=cancel.is_cancelled,
-        )
-        return ToolResult(
-            status="success",
-            message=f"远程训练完成 (job_id={job_id})",
-            metrics={"job_id": job_id},
-        )
-
-
 _SSH_PROPERTIES = {
     "ssh_address": {"type": "string", "description": "如 ssh -p 2222 root@host、root@host:2222 或仅 host（端口 22、用户 root）"},
     "password": {"type": "string"},
@@ -234,10 +168,6 @@ class SSHTrainTool:
     def run(self, inputs: dict, context: DataContext, reporter, cancel: CancelToken) -> ToolResult:
         cancel.raise_if_cancelled()
 
-        def line_cb(line: str) -> None:
-            reporter.log(line)
-            cancel.raise_if_cancelled()
-
         import yaml
         config = yaml.safe_load(Path(str(inputs["config_path"])).read_text(encoding="utf-8")) or {}
         save_dir = inputs.get("save_dir") or config.get("train", {}).get("save_dir", "./workspace/runs/training")
@@ -248,7 +178,8 @@ class SSHTrainTool:
             save_dir=str(save_dir),
             resume_from=str(inputs["resume_from"]) if inputs.get("resume_from") else None,
             auto_install=bool(inputs.get("auto_install", False)),
-            line_callback=line_cb,
+            # The SSH client owns cancellation, including the final stop confirmation.
+            line_callback=reporter.log,
             should_cancel=cancel.is_cancelled,
         )
         checkpoint = Path(result["save_dir"]) / "best_model.pth"

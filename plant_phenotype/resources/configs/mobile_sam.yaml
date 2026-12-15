@@ -1,6 +1,6 @@
 # MobileSAM TinyViT 整图分割（空提示，无点/框/掩码）。源码已随仓库提供。
-# 把官方 mobile_sam.pt 的路径填到 model.checkpoint（已放在 weights/mobile_sam.pt，仅用于初始化训练）。
-# 图像分割用已微调权重 weights/seg_mobile_sam.pth（测试 Dice 0.6841），不要把它填进 checkpoint。
+# 官方 mobile_sam.pt 仅用于初始化训练，默认路径见 model.checkpoint。
+# 图像分割用已微调权重 workspace/weights/seg_mobile_sam.pth（测试 Dice 0.6841），不要把它填进 checkpoint。
 # 训练输入为 512，模型内部缩放到 1024，显存占用高于 U-Net。
 
 experiment_name: root_mobile_sam
@@ -35,7 +35,7 @@ train:
 
 model:
   name: mobile_sam
-  checkpoint: weights/mobile_sam.pt
+  checkpoint: workspace/weights/mobile_sam.pt
   encoder_size: 1024
   in_channels: 3
   classes: 1

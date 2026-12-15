@@ -1,5 +1,5 @@
 # ImageNet 预训练 ResNet50 + U-Net，只冻结 layer1（第一个残差阶段，含其 BN）。
-# 图像分割用已训练权重 weights/seg_unet_resnet50_freeze_layer1.pth（种子 44，测试 Dice 0.6734）。
+# 图像分割用已训练权重 workspace/weights/seg_unet_resnet50_freeze_layer1.pth（种子 44，测试 Dice 0.6734）。
 # stem（conv1、bn1）、layer2 及之后、解码器保持可训练。
 
 experiment_name: root_unet_resnet50_freeze_layer1

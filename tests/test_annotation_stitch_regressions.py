@@ -19,7 +19,7 @@ from plant_phenotype.annotation.reassemble import reassemble_from_tiles
 
 class TestAnnotationStitchRegressions(unittest.TestCase):
     def setUp(self) -> None:
-        scratch = _ROOT / "workspace" / "test_tmp"
+        scratch = _ROOT / "workspace" / "tmp" / "tests"
         scratch.mkdir(parents=True, exist_ok=True)
         self._tmp = tempfile.TemporaryDirectory(prefix="stitch_", dir=scratch)
         self.addCleanup(self._tmp.cleanup)

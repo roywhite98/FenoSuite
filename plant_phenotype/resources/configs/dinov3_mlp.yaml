@@ -1,4 +1,4 @@
-# DINOv3 + MLP。需另装 requirements-dinov3.txt
+# DINOv3 + MLP。使用该模型前执行 pip install transformers
 
 experiment_name: root_dinov3_mlp
 

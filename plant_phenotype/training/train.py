@@ -25,7 +25,7 @@ import yaml
 from plant_phenotype.datasets.pairing import SPLIT_ALIASES
 from plant_phenotype.datasets.training_source import binary_training_splits, describe_splits, is_dataset_dir
 from plant_phenotype.image_io import DEFAULT_IMAGE_EXTENSIONS, normalize_extensions
-from .dataset.root_dataset import RootSegDataset
+from .dataset import RootSegDataset
 from .losses import build_criterion
 from .metrics import dice_coef, iou_score
 from plant_phenotype.models.build_model import build_model_from_config
@@ -347,7 +347,7 @@ def _run_training_impl(
         try:
             import transformers  # noqa: F401
         except ImportError:
-            log("Error: DINOv3 模型需要 'transformers'。请安装: pip install transformers accelerate")
+            log("Error: DINOv3 模型需要 'transformers'。请安装: pip install transformers")
             raise SystemExit(1)
     init_checkpoint = None
     if name_lower in ("mobile_sam", "mobilesam") and not resume_from:
@@ -463,7 +463,7 @@ def run_training(
     use_cpu: bool = False,
     resume_from: Optional[str] = None,
 ) -> None:
-    """进程内执行训练，供 GUI/ server 调用。"""
+    """进程内执行训练，供 GUI 调用。"""
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     if data_root is not None:

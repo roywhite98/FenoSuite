@@ -16,8 +16,6 @@ import tempfile
 from pathlib import Path
 from string import Template
 
-APP_VERSION = "1.0.0"
-
 _FONT_FAMILY = '"Microsoft YaHei", "PingFang SC", sans-serif'
 _FONT_SIZE = "13px"
 
@@ -738,4 +736,5 @@ def apply_app_theme(app) -> None:
 
 
 def window_title() -> str:
-    return f"植物表型分析软件 v{APP_VERSION}"
+    from .i18n import tr
+    return tr("植物表型分析软件")

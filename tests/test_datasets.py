@@ -335,6 +335,25 @@ class TestSamplesAndPredictions(DatasetTestCase):
         # 再次写回会覆盖之前的预测，但仍不触碰人工标注
         self.assertEqual(importer.write_back_predictions(again, pred)["written"], 1)
 
+    def test_stop_prediction_import_keeps_completed_masks_indexed(self) -> None:
+        ds, manual, pred = self._binary_with_samples()
+        _gray_mask(pred / "c_mask.png", _binary_arr())
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            importer.write_back_predictions(ds, pred, cancel=lambda: ds.samples[1].status == "predicted")
+        saved = self.store.load(ds.id)
+        self.assertEqual([s.status for s in saved.samples], ["annotated", "predicted", "unlabeled"])
+        np.testing.assert_array_equal(saved.load_index_mask(saved.samples[0]), manual)
+        self.assertTrue(saved.abs(saved.samples[1].mask).is_file())
+
+    def test_stop_copying_prediction_images_keeps_index(self) -> None:
+        src, _, _ = self._binary_with_samples()
+        dst = self.store.create("部分预测")
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            importer.add_images(dst, [src.abs(s.image) for s in src.samples], cancel=lambda: bool(dst.samples))
+        saved = self.store.load(dst.id)
+        self.assertEqual(len(saved.samples), 1)
+        self.assertTrue(saved.abs(saved.samples[0].image).is_file())
+
     def test_write_back_refused_for_multiclass(self) -> None:
         classes = [LabelClass(0, "背景"), LabelClass(1, "根"), LabelClass(2, "叶")]
         ds = self.store.create("多类", classes=classes)

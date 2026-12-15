@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 import numpy as np
+from plant_phenotype.gui.i18n import set_text, tr, translate_ui
+
 from PyQt6.QtCore import Qt, QSettings, QThread, pyqtSignal, QRectF
 from PyQt6.QtGui import (
     QImage,
@@ -221,21 +223,17 @@ class AnnotationTab(QWidget):
 
         self._otsu_fill_btn = QPushButton("大津油漆桶")
         self._otsu_fill_btn.setCheckable(True)
-        self._otsu_fill_btn.setToolTip("基于阈值的填充，阈值可用滑块调节；可点「取大津」用当前图自动计算阈值")
+        self._otsu_fill_btn.setToolTip("按灰度阈值填充")
         tools_side_layout.addWidget(self._otsu_fill_btn)
 
         self._region_grow_btn = QPushButton("区域增长")
         self._region_grow_btn.setCheckable(True)
-        self._region_grow_btn.setToolTip("区域增长法填充：从种子点扩展，灰度与种子点差值在容差内的连通区域")
+        self._region_grow_btn.setToolTip("填充灰度差在容差内的相邻像素")
         tools_side_layout.addWidget(self._region_grow_btn)
 
         self._sam2_btn = QPushButton("SAM2\n点提示")
         self._sam2_btn.setCheckable(True)
-        self._sam2_btn.setToolTip(
-            "权重按 resources/configs/sam2_weights.yaml 自动下载或使用缓存。左键落点（半透明圆为预览），"
-            "右键删附近误点；调「预览透明度」看 mask；满意后点「确定分割并写入标注」。"
-            "其它工具下右键仍切换标注层显示。"
-        )
+        self._sam2_btn.setToolTip("左键添加提示点，右键移除")
         tools_side_layout.addWidget(self._sam2_btn)
 
         tools_side_layout.addStretch(1)
@@ -289,14 +287,7 @@ class AnnotationTab(QWidget):
         self._tool_options_stack.addWidget(page_brush)
 
         # 页 1：油漆桶
-        page_fill = QWidget()
-        fill_row = QHBoxLayout(page_fill)
-        fill_row.setContentsMargins(4, 0, 4, 0)
-        fill_row.addWidget(
-            QLabel("点击图像中要标注为前景的连通区域进行填充。")
-        )
-        fill_row.addStretch(1)
-        self._tool_options_stack.addWidget(page_fill)
+        self._tool_options_stack.addWidget(QWidget())
 
         # 页 2：大津油漆桶
         page_otsu = QWidget()
@@ -316,7 +307,7 @@ class AnnotationTab(QWidget):
         self._otsu_threshold_label.setMinimumWidth(28)
         otsu_row.addWidget(self._otsu_threshold_label)
         self._otsu_auto_btn = QPushButton("取大津")
-        self._otsu_auto_btn.setToolTip("根据当前图像自动计算大津阈值并设为滑块值")
+        self._otsu_auto_btn.setToolTip("计算大津阈值")
         self._otsu_auto_btn.clicked.connect(self._on_otsu_auto_clicked)
         otsu_row.addWidget(self._otsu_auto_btn)
         otsu_row.addStretch(1)
@@ -342,7 +333,7 @@ class AnnotationTab(QWidget):
         region_row.addStretch(1)
         self._tool_options_stack.addWidget(page_region)
 
-        # 页 4：SAM2（无 Encoder/Decoder 路径 UI，权重仅由配置/缓存与 QSettings 解析）
+        # 页 4：SAM2（权重由标注门面统一解析）
         page_sam2 = QWidget()
         sam2_outer = QVBoxLayout(page_sam2)
         sam2_outer.setContentsMargins(0, 0, 0, 0)
@@ -367,10 +358,10 @@ class AnnotationTab(QWidget):
         self._sam2_pos_btn = QPushButton("正点")
         self._sam2_pos_btn.setCheckable(True)
         self._sam2_pos_btn.setChecked(True)
-        self._sam2_pos_btn.setToolTip("左键在图像上添加正样本点；SAM2 模式下右键可删除附近的点")
+        self._sam2_pos_btn.setToolTip("标记前景")
         self._sam2_neg_btn = QPushButton("负点")
         self._sam2_neg_btn.setCheckable(True)
-        self._sam2_neg_btn.setToolTip("左键在图像上添加负样本点；SAM2 模式下右键可删除附近的点")
+        self._sam2_neg_btn.setToolTip("标记背景")
         self._sam2_polarity_group = QButtonGroup(self)
         self._sam2_polarity_group.setExclusive(True)
         self._sam2_polarity_group.addButton(self._sam2_pos_btn)
@@ -389,7 +380,7 @@ class AnnotationTab(QWidget):
             self._sam2_point_radius_spin.setValue(int(pr_saved))
         except (TypeError, ValueError):
             self._sam2_point_radius_spin.setValue(8)
-        self._sam2_point_radius_spin.setToolTip("提示点在图上的显示大小；SAM2 模式下可 Ctrl+滚轮微调")
+        self._sam2_point_radius_spin.setToolTip("Ctrl+滚轮调整半径")
         self._sam2_point_radius_spin.valueChanged.connect(self._on_sam2_point_radius_changed)
         self._sam2_point_radius_spin.setMaximumHeight(28)
         sam2_h.addWidget(self._sam2_point_radius_spin)
@@ -407,7 +398,7 @@ class AnnotationTab(QWidget):
         self._sam2_overlay_slider.setValue(ov_i)
         self._sam2_overlay_slider.setMinimumWidth(60)
         self._sam2_overlay_slider.setMaximumWidth(120)
-        self._sam2_overlay_slider.setToolTip("SAM2 分割预览 mask 叠加透明度（不影响写入标注后的结果）")
+        self._sam2_overlay_slider.setToolTip("仅影响预览")
         self._sam2_overlay_slider.valueChanged.connect(self._on_sam2_overlay_opacity_changed)
         self._sam2_overlay_slider.setMaximumHeight(24)
         sam2_h.addWidget(self._sam2_overlay_slider)
@@ -417,13 +408,13 @@ class AnnotationTab(QWidget):
 
         sam2_h.addStretch(1)
 
-        self._sam2_clear_btn = QPushButton("清除 SAM2 提示")
-        self._sam2_clear_btn.setToolTip("清除正负点与预览 overlay，保留当前图的 embedding 缓存")
+        self._sam2_clear_btn = QPushButton("清除提示点")
+        self._sam2_clear_btn.setToolTip("清除提示点和预览")
         self._sam2_clear_btn.clicked.connect(self._sam2_clear_prompts)
         sam2_action_row.addWidget(self._sam2_clear_btn)
-        self._sam2_apply_btn = QPushButton("确定分割并写入标注")
+        self._sam2_apply_btn = QPushButton("写入标注")
         self._sam2_apply_btn.setToolTip(
-            "确认将当前 SAM2 预览 mask 合并到标注层；写入后可 Ctrl+Z 撤销，再保存 Mask 落盘。"
+            "合并到标注层 · Ctrl+Z 撤销"
         )
         self._sam2_apply_btn.setProperty("mdRole", "filled")
         self._sam2_apply_btn.clicked.connect(self._sam2_apply_preview)
@@ -450,7 +441,7 @@ class AnnotationTab(QWidget):
         open_btn.clicked.connect(self._open_image)
         file_row.addWidget(open_btn)
 
-        save_btn = QPushButton("保存 Mask")
+        save_btn = QPushButton("保存掩码")
         save_btn.clicked.connect(self._save_mask)
         file_row.addWidget(save_btn)
 
@@ -458,12 +449,12 @@ class AnnotationTab(QWidget):
         out_btn.clicked.connect(self._select_output_dir)
         file_row.addWidget(out_btn)
 
-        tile_btn = QPushButton("对目录执行切块")
-        tile_btn.setToolTip("切割已标注的原图或直接切割原图：选择源目录（可有或没有 *_mask.png）、切块输出目录与参数")
+        tile_btn = QPushButton("批量切块")
+        tile_btn.setToolTip("切分目录中的原图与掩码")
         tile_btn.clicked.connect(self._run_preprocessing)
         file_row.addWidget(tile_btn)
-        reassemble_btn = QPushButton("还原切块为整图")
-        reassemble_btn.setToolTip("从含 meta.json 的切块目录拼接还原整图与 mask")
+        reassemble_btn = QPushButton("拼接还原")
+        reassemble_btn.setToolTip("还原原图与掩码")
         reassemble_btn.clicked.connect(self._run_reassemble)
         file_row.addWidget(reassemble_btn)
         equalize_widths([open_btn, save_btn, out_btn, tile_btn, reassemble_btn])
@@ -541,7 +532,7 @@ class AnnotationTab(QWidget):
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(self._canvas)
-        self._status_label = QLabel("请在右侧选择数据集样本（或切到「文件夹」打开图像）。← → 键切换图片；Ctrl+滚轮调整笔刷。")
+        self._status_label = QLabel()
         self._status_label.setProperty("mdRole", "status")
         left_layout.addWidget(self._status_label)
         splitter.addWidget(left)
@@ -642,50 +633,29 @@ class AnnotationTab(QWidget):
             item.setRect(QRectF(x - r, y - r, 2 * r, 2 * r))
 
     def _ensure_sam2_model(self) -> bool:
-        st = QSettings()
-        enc_s = str(st.value("annotation_sam2_encoder_path", "") or "").strip()
-        dec_s = str(st.value("annotation_sam2_decoder_path", "") or "").strip()
-        enc = Path(enc_s) if enc_s else None
-        dec = Path(dec_s) if dec_s else None
-        enc_ok = enc is not None and enc.is_file()
-        dec_ok = dec is not None and dec.is_file()
+        # 旧版 QSettings 中自动保存的缓存路径不能覆盖当前工作区的模型。
+        try:
+            pair = get_facade().ensure_sam2_weights(
+                status=self._status_label.setText,
+                pulse=QApplication.processEvents,
+            )
+        except Exception as e:
+            QMessageBox.warning(
+                self,
+                "SAM2",
+                tr("无法使用本地 ONNX，且根据配置自动下载失败：\n{}\n\n请检查网络，或编辑 resources/configs/sam2_weights.yaml / 缓存目录中的权重。", e),
+            )
+            return False
 
-        if enc_ok and dec_ok:
-            resolved_enc, resolved_dec = enc.resolve(), dec.resolve()
-        else:
-            try:
-                def _pulse() -> None:
-                    QApplication.processEvents()
-
-                cache_enc, cache_dec = get_facade().ensure_sam2_weights(
-                    status=self._status_label.setText,
-                    pulse=_pulse,
-                )
-                resolved_enc = enc.resolve() if enc_ok else cache_enc.resolve()
-                resolved_dec = dec.resolve() if dec_ok else cache_dec.resolve()
-                if not enc_ok:
-                    st.setValue("annotation_sam2_encoder_path", str(cache_enc))
-                if not dec_ok:
-                    st.setValue("annotation_sam2_decoder_path", str(cache_dec))
-            except Exception as e:
-                QMessageBox.warning(
-                    self,
-                    "SAM2",
-                    "无法使用本地 ONNX，且根据配置自动下载失败：\n"
-                    f"{e}\n\n"
-                    "请检查网络，或编辑 resources/configs/sam2_weights.yaml / 缓存目录中的权重。",
-                )
-                return False
-
-        pair = (resolved_enc, resolved_dec)
         if self._sam2_model is not None and self._sam2_model_paths == pair:
             return True
         try:
-            self._sam2_model = get_facade().create_sam2_session(resolved_enc, resolved_dec)
+            self._sam2_model = get_facade().create_sam2_session(*pair)
+            self._sam2_cache.clear()
             self._sam2_model_paths = pair
             return True
         except Exception as e:
-            QMessageBox.warning(self, "SAM2", f"加载 ONNX 失败:\n{e}")
+            QMessageBox.warning(self, "SAM2", tr("加载 ONNX 失败:\n{}", e))
             self._sam2_model = None
             self._sam2_model_paths = None
             return False
@@ -712,19 +682,19 @@ class AnnotationTab(QWidget):
                 best_d2 = d2
                 best_i = i
         if best_i < 0:
-            self._status_label.setText("SAM2：附近无提示点，请右键更靠近绿/红圆点")
+            set_text(self._status_label, "附近无提示点")
             return
         self._sam2_marks.pop(best_i)
         it = self._sam2_marker_items.pop(best_i)
         self._canvas.scene().removeItem(it)
-        self._status_label.setText("SAM2：已删除一个提示点")
+        set_text(self._status_label, "已删除提示点")
         self._sam2_schedule_infer_or_clear_preview()
 
     def _sam2_schedule_infer_or_clear_preview(self) -> None:
         if not get_facade().marks_need_positive(self._sam2_marks):
             self._sam2_preview_mask = None
             self._canvas.set_overlay(None)
-            self._status_label.setText("SAM2：请至少添加一个正点后再预测")
+            set_text(self._status_label, "缺少正点")
             return
         self._sam2_schedule_infer()
 
@@ -760,7 +730,7 @@ class AnnotationTab(QWidget):
         if self._sam2_worker is not None and self._sam2_worker.isRunning():
             return
         if not get_facade().marks_need_positive(self._sam2_marks):
-            self._status_label.setText("SAM2：请至少添加一个正点后再预测")
+            set_text(self._status_label, "缺少正点")
             return
         if not self._ensure_sam2_model():
             return
@@ -775,7 +745,7 @@ class AnnotationTab(QWidget):
         self._sam2_worker.finished_ok.connect(self._on_sam2_infer_ok)
         self._sam2_worker.finished_err.connect(self._on_sam2_infer_err)
         self._sam2_worker.finished.connect(self._on_sam2_worker_finished)
-        self._status_label.setText("SAM2：推理中…")
+        set_text(self._status_label, "SAM2：推理中…")
         self._sam2_worker.start()
 
     def _on_sam2_infer_ok(self, mask_b, emb_out, cache_key: str, gen: int) -> None:
@@ -784,12 +754,12 @@ class AnnotationTab(QWidget):
         self._sam2_cache.put(cache_key, emb_out)
         self._sam2_preview_mask = mask_b
         self._sam2_show_overlay(mask_b)
-        self._status_label.setText("SAM2：预览已更新，确认后请点击「确定分割并写入标注」")
+        set_text(self._status_label, "预览已更新")
 
     def _on_sam2_infer_err(self, msg: str, gen: int) -> None:
         if gen != self._sam2_gen:
             return
-        QMessageBox.warning(self, "SAM2 推理失败", msg)
+        QMessageBox.warning(self, tr("SAM2 推理失败"), msg)
 
     def _on_sam2_worker_finished(self) -> None:
         w = self.sender()
@@ -812,15 +782,15 @@ class AnnotationTab(QWidget):
         self._sam2_remove_all_markers()
         self._sam2_preview_mask = None
         self._canvas.set_overlay(None)
-        self._status_label.setText("已清除 SAM2 提示与预览")
+        set_text(self._status_label, "已清除提示点与预览")
 
     def _sam2_apply_preview(self) -> None:
         pm = self._sam2_preview_mask
         if pm is None or not np.any(pm):
             QMessageBox.information(
                 self,
-                "确定分割",
-                "当前没有可用的预览 mask。请先放置至少一个正点，待预览出现后再点击「确定分割并写入标注」。",
+                tr("确定分割"),
+                tr("暂无可写入的预览。"),
             )
             return
         layer = self._canvas.get_annotation_layer()
@@ -834,7 +804,7 @@ class AnnotationTab(QWidget):
         self._sam2_remove_all_markers()
         self._sam2_preview_mask = None
         self._canvas.set_overlay(None)
-        self._status_label.setText("已确定分割：SAM2 预览已写入标注层（可 Ctrl+Z 撤销）")
+        set_text(self._status_label, "已写入标注")
 
     def _settings_key_open_dir(self) -> str:
         return "annotation_last_open_directory"
@@ -849,11 +819,11 @@ class AnnotationTab(QWidget):
             start = str(saved)
         elif self._output_dir and self._output_dir.is_dir():
             start = str(self._output_dir)
-        d = QFileDialog.getExistingDirectory(self, "选择标注输出目录（保存 mask 的目录）", start)
+        d = QFileDialog.getExistingDirectory(self, tr("选择标注目录"), start)
         if d:
             self._output_dir = Path(d)
             QSettings().setValue(self._settings_key_output_dir(), str(self._output_dir.resolve()))
-            self._status_label.setText(f"标注输出目录: {self._output_dir}")
+            set_text(self._status_label, "标注输出目录: {}", self._output_dir)
 
     def _open_image(self) -> None:
         start = str(Path.home())
@@ -864,9 +834,9 @@ class AnnotationTab(QWidget):
             start = str(self._current_image_path.parent)
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "选择图像",
+            tr("选择图像"),
             start,
-            "图像 (" + " ".join(f"*{e}" for e in IMAGE_EXTENSIONS) + ")",
+            tr("图像 (") + " ".join(f"*{e}" for e in IMAGE_EXTENSIONS) + ")",
         )
         if path:
             self._load_image_at_path(Path(path))
@@ -877,7 +847,7 @@ class AnnotationTab(QWidget):
         try:
             ds = self._platform_app.datasets.store.load(dataset_id)
         except Exception as e:
-            QMessageBox.warning(self, "数据集", str(e))
+            QMessageBox.warning(self, tr("数据集"), str(e))
             return
         sample = ds.sample(sample_id)
         if sample is None:
@@ -894,7 +864,7 @@ class AnnotationTab(QWidget):
             return True
         if not path.is_file():
             if sample_ref is not None:
-                QMessageBox.warning(self, "打开失败", f"原图不存在，请在「数据集」页运行数据校验:\n{path}")
+                QMessageBox.warning(self, tr("打开失败"), tr("原图不存在，请在「数据集」页运行数据校验:\n{}", path))
             return False
         if self._current_image_path is not None and not self._ask_save_before_switch():
             return False
@@ -902,7 +872,7 @@ class AnnotationTab(QWidget):
         try:
             qimg, arr = _load_qimage(path)
         except Exception as e:
-            QMessageBox.warning(self, "打开失败", str(e))
+            QMessageBox.warning(self, tr("打开失败"), str(e))
             return False
         self._current_image_path = path
         self._current_sample = sample_ref
@@ -941,14 +911,14 @@ class AnnotationTab(QWidget):
             sample = ds.sample(self._current_sample[1])
             index = ds.load_index_mask(sample) if sample is not None else None
         except Exception as e:
-            self._status_label.setText(f"掩码读取失败: {e}")
+            set_text(self._status_label, "掩码读取失败: {}", e)
             return
         if index is None:
-            self._status_label.setText("该样本没有掩码，仍显示原图")
+            set_text(self._status_label, "该样本没有掩码，仍显示原图")
             self._dataset_panel.set_display_mode("image")
             return
         if index.shape[:2] != (self._sample_base_qimg.height(), self._sample_base_qimg.width()):
-            self._status_label.setText("掩码尺寸与原图不一致，仍显示原图")
+            set_text(self._status_label, "掩码尺寸与原图不一致，仍显示原图")
             self._dataset_panel.set_display_mode("image")
             return
         from plant_phenotype.datasets.mask_io import preview_mask_rgb
@@ -956,7 +926,7 @@ class AnnotationTab(QWidget):
         qimg = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.shape[1] * 3, QImage.Format.Format_RGB888).copy()
         if self._canvas.replace_base_image(qimg):
             self._canvas.set_annotation_visible(False)
-            self._status_label.setText("正在显示掩码；切回「原图」可继续标注")
+            set_text(self._status_label, "掩码预览")
 
     def _load_dataset_mask(self, sample_ref: tuple[str, str], width: int, height: int) -> str:
         """加载数据集样本的掩码（多类别/实例合并为前景仅供显示），返回状态栏文字。"""
@@ -966,18 +936,18 @@ class AnnotationTab(QWidget):
         try:
             index = ds.load_index_mask(sample)
         except Exception as e:
-            return f"{text}　⚠ 掩码读取失败: {e}"
+            return tr("{}　⚠ 掩码读取失败: {}", text, e)
         if index is not None:
             fg = index > 0
             if fg.shape != (height, width):
-                return f"{text}　⚠ 掩码尺寸与原图不一致，未加载；请在「数据集」页校验"
+                return tr("{}　⚠ 掩码尺寸与原图不一致，未加载；请在「数据集」页校验", text)
             layer = self._canvas.get_annotation_layer()
             if layer is not None:
                 layer.apply_mask(fg.astype(np.uint8), is_erase=False)
                 self._canvas.refresh_annotation_display()
         reason = ds.protection_reason()
         if reason:
-            text += "　⚠ 只读显示（各类别合并为前景）：" + reason
+            text += tr("　⚠ 只读预览：") + reason
         return text
 
     def _mask_path_for_image(self, image_path: Path) -> Path | None:
@@ -1047,7 +1017,7 @@ class AnnotationTab(QWidget):
             layer.replace_with(prev)
             self._canvas.set_annotation_layer(layer)
             self._canvas.scene().update()
-            self._status_label.setText("已撤销")
+            set_text(self._status_label, "已撤销")
 
     def _has_unsaved_annotation(self) -> bool:
         """当前图像是否有未保存的修改（仅当用户实际编辑过标注时为 True，仅加载已有 mask 未改不算）。"""
@@ -1066,7 +1036,7 @@ class AnnotationTab(QWidget):
         dlg.setWindowTitle("未保存的标注")
         layout = QVBoxLayout(dlg)
         layout.addWidget(QLabel("当前图像有未保存的标注，是否保存？"))
-        auto_save_cb = QCheckBox("下次默认保存（切换图片时自动保存，不再询问；重启软件后重置）")
+        auto_save_cb = QCheckBox("本次会话切图时自动保存")
         auto_save_cb.setChecked(False)
         layout.addWidget(auto_save_cb)
         btns = QDialogButtonBox(
@@ -1095,6 +1065,7 @@ class AnnotationTab(QWidget):
         no_btn.clicked.connect(on_no)
         cancel_btn.clicked.connect(on_cancel)
         layout.addWidget(btns)
+        translate_ui(dlg)
         dlg.exec()
         if not result_holder:
             return False
@@ -1104,7 +1075,7 @@ class AnnotationTab(QWidget):
         """保存当前标注到 mask 文件。返回 True 表示已保存，False 表示未保存（取消或失败）。"""
         layer = self._canvas.get_annotation_layer()
         if layer is None:
-            QMessageBox.information(self, "保存 Mask", "请先打开一张图像并标注。")
+            QMessageBox.information(self, tr("保存掩码"), tr("请先打开一张图像并标注。"))
             return False
         if self._current_sample is not None:
             return self._save_to_dataset(layer.get_foreground_mask())
@@ -1125,10 +1096,10 @@ class AnnotationTab(QWidget):
                     Image.fromarray(out).save(out_path)
                     self._annotation_modified = False
                     self._last_save_dir = effective_out_dir
-                    self._status_label.setText(f"已保存: {out_path.name}")
+                    set_text(self._status_label, "已保存: {}", out_path.name)
                     return True
                 except Exception as e:
-                    QMessageBox.warning(self, "保存失败", str(e))
+                    QMessageBox.warning(self, tr("保存失败"), str(e))
                     return False
         default_path = None
         if self._current_image_path is not None:
@@ -1140,7 +1111,7 @@ class AnnotationTab(QWidget):
         if default_path and not default_path.parent.exists():
             start = str(QSettings().value("last_dir/annotation_save_mask", str(Path.home())))
         path, _ = QFileDialog.getSaveFileName(
-            self, "保存 Mask", start, "PNG (*.png)",
+            self, tr("保存掩码"), start, "PNG (*.png)",
         )
         if not path:
             return False
@@ -1153,10 +1124,10 @@ class AnnotationTab(QWidget):
             self._annotation_modified = False
             self._last_save_dir = path.parent
             QSettings().setValue("last_dir/annotation_save_mask", str(path.parent))
-            self._status_label.setText(f"已保存: {path.name}")
+            set_text(self._status_label, "已保存: {}", path.name)
             return True
         except Exception as e:
-            QMessageBox.warning(self, "保存失败", str(e))
+            QMessageBox.warning(self, tr("保存失败"), str(e))
             return False
 
     def _save_to_dataset(self, foreground: np.ndarray) -> bool:
@@ -1167,19 +1138,18 @@ class AnnotationTab(QWidget):
             sample = ds.save_binary_annotation(sample_id, foreground)
         except DatasetProtectedError as e:
             QMessageBox.warning(
-                self, "已保护，未保存",
-                f"{e}\n\n当前标注工具只能写二值掩码。完整的多类别/实例标注需另行扩展；"
-                "如需二值化，请在「数据集」页先复制数据集，再合并类别。",
+                self, tr("已保护，未保存"),
+                tr("{}\n\n当前标注工具只能写二值掩码。完整的多类别/实例标注需另行扩展；如需二值化，请在「数据集」页先复制数据集，再合并类别。", e),
             )
             return False
         except DatasetError as e:
-            QMessageBox.warning(self, "保存失败", str(e))
+            QMessageBox.warning(self, tr("保存失败"), str(e))
             return False
         except Exception as e:
-            QMessageBox.warning(self, "保存失败", str(e))
+            QMessageBox.warning(self, tr("保存失败"), str(e))
             return False
         self._annotation_modified = False
-        self._status_label.setText(f"已保存到数据集「{ds.name}」: {sample.mask}")
+        set_text(self._status_label, "已保存到数据集「{}」: {}", ds.name, sample.mask)
         service.notify_changed(dataset_id)
         return True
 
@@ -1321,8 +1291,8 @@ class AnnotationTab(QWidget):
         if base is None or base.size == 0:
             QMessageBox.information(
                 self,
-                "取大津",
-                "请先打开一张图像。",
+                tr("取大津"),
+                tr("请先打开一张图像。"),
             )
             return
         th = get_facade().compute_otsu_threshold(base)
@@ -1349,7 +1319,7 @@ class AnnotationTab(QWidget):
             start = str(saved_src)
         source_dir = QFileDialog.getExistingDirectory(
             self,
-            "选择要切块的目录（原图所在，可有或没有 *_mask.png）",
+            tr("选择原图目录"),
             start,
         )
         if not source_dir:
@@ -1361,7 +1331,7 @@ class AnnotationTab(QWidget):
         if saved_tiles and Path(str(saved_tiles)).is_dir():
             tiles_start = str(saved_tiles)
         tiles_dir = QFileDialog.getExistingDirectory(
-            self, "选择切块输出根目录", tiles_start,
+            self, tr("选择切块输出根目录"), tiles_start,
         )
         if not tiles_dir:
             return
@@ -1385,6 +1355,7 @@ class AnnotationTab(QWidget):
         btns.accepted.connect(dlg.accept)
         btns.rejected.connect(dlg.reject)
         form.addRow(btns)
+        translate_ui(dlg)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         tile_size = tile_spin.value()
@@ -1408,16 +1379,16 @@ class AnnotationTab(QWidget):
         saved = QSettings().value("last_dir/annotation_reassemble_dir", None)
         if saved and Path(str(saved)).is_dir():
             start = str(saved)
-        tile_dir = QFileDialog.getExistingDirectory(self, "选择切块目录（含 meta.json）", start)
+        tile_dir = QFileDialog.getExistingDirectory(self, tr("选择切块目录"), start)
         if not tile_dir:
             return
         tile_dir = Path(tile_dir)
         QSettings().setValue("last_dir/annotation_reassemble_dir", str(tile_dir))
         if not (tile_dir / "meta.json").exists():
-            QMessageBox.warning(self, "错误", "该目录下无 meta.json")
+            QMessageBox.warning(self, tr("错误"), tr("该目录下无 meta.json"))
             return
         save_start = str(QSettings().value("last_dir/annotation_reassemble_save", str(Path.home())))
-        out_path, _ = QFileDialog.getSaveFileName(self, "保存还原后的图像", save_start, "PNG (*.png)")
+        out_path, _ = QFileDialog.getSaveFileName(self, tr("保存还原后的图像"), save_start, "PNG (*.png)")
         if not out_path:
             return
         out_path = Path(out_path)
@@ -1447,18 +1418,13 @@ class AnnotationTab(QWidget):
         self._tile_btn.setEnabled(True)
         self._reassemble_btn.setEnabled(True)
         if state.status != "success":
-            QMessageBox.critical(self, "任务失败", state.error or state.message)
+            QMessageBox.critical(self, tr("任务失败"), state.error or state.message)
         elif kind == "tile":
             count = state.result.metrics["image_count"]
             if count:
-                QMessageBox.information(self, "完成", f"已对 {count} 张图执行切块，结果写入: {self._tiles_base_dir}")
+                QMessageBox.information(self, tr("完成"), tr("已对 {} 张图执行切块，结果写入: {}", count, self._tiles_base_dir))
             else:
-                QMessageBox.warning(self, "切块", "源目录中未找到可切块的图像。")
+                QMessageBox.warning(self, tr("切块"), tr("源目录中未找到可切块的图像。"))
         else:
             artifact_paths = [str(item.path) for item in state.result.artifacts]
-            QMessageBox.information(self, "完成", "已保存: " + " 与 ".join(artifact_paths))
-
-
-def build_annotation_tab(parent=None, app=None) -> QWidget:
-    """构建数据标注 Tab 控件（供插件注册调用）。"""
-    return AnnotationTab(parent, platform_app=app)
+            QMessageBox.information(self, tr("完成"), tr("已保存: ") + tr(" 与 ").join(artifact_paths))

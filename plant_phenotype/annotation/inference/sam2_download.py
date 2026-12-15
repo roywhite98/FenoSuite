@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""根据配置将 SAM2 ONNX 权重下载到本地缓存目录。"""
+"""优先使用工作区的 SAM2 ONNX 权重，缺少整套权重时使用下载缓存。"""
 from __future__ import annotations
 
 import os
@@ -10,13 +10,16 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 import yaml
 
+from plant_phenotype.datasets.paths import workspace_root
+
 # 与 sam2_download 同包层级上溯到 plant_phenotype 根目录
 _PKG_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = _PKG_ROOT / "resources" / "configs" / "sam2_weights.yaml"
+_CACHE_ENV = "PLANT_PHENO_SAM2_CACHE"
 
 
 def default_cache_dir() -> Path:
-    base = os.environ.get("PLANT_PHENO_SAM2_CACHE", "").strip()
+    base = os.environ.get(_CACHE_ENV, "").strip()
     if base:
         return Path(base).expanduser().resolve()
     return (Path.home() / ".cache" / "plant_phenotype" / "sam2_onnx").resolve()
@@ -72,16 +75,19 @@ def ensure_sam2_weights(
     status: Optional[Callable[[str], None]] = None,
     pulse: Optional[Callable[[], None]] = None,
 ) -> Tuple[Path, Path]:
-    """
-    若缓存中尚无文件则从配置 URL 下载。
-    返回 (encoder_path, decoder_path)。
-    """
+    """显式目录优先，其次为工作区完整的一对权重，最后使用用户缓存。"""
     cfg = load_sam2_weight_config(config_path)
-    cdir = (cache_dir or default_cache_dir()).resolve()
-    cdir.mkdir(parents=True, exist_ok=True)
-
     enc_name = str(cfg["encoder_filename"]).strip()
     dec_name = str(cfg["decoder_filename"]).strip()
+    if cache_dir is None and not os.environ.get(_CACHE_ENV, "").strip():
+        weights = workspace_root() / "weights"
+        pair = (weights / enc_name, weights / dec_name)
+        if all(path.is_file() and path.stat().st_size > 0 for path in pair):
+            return pair
+
+    # 保持两份权重来自同一个目录，不向工作区补下载原版解码器。
+    cdir = (cache_dir or default_cache_dir()).resolve()
+    cdir.mkdir(parents=True, exist_ok=True)
     enc_path = cdir / enc_name
     dec_path = cdir / dec_name
 

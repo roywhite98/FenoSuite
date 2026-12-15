@@ -62,10 +62,6 @@ class BatchPredictTool:
         Path(out_dir).mkdir(parents=True, exist_ok=True)
         cancel.raise_if_cancelled()
 
-        def line_cb(line: str) -> None:
-            reporter.log(line)
-            cancel.raise_if_cancelled()
-
         try:
             success, failed = get_facade().batch_predict(
                 config_path=cfg,
@@ -73,12 +69,14 @@ class BatchPredictTool:
                 image_dir=img_dir,
                 output_dir=out_dir,
                 no_cuda=no_cuda,
-                line_callback=line_cb,
+                line_callback=reporter.log,
+                cancel=cancel.is_cancelled,
                 image_files=[str(f) for f in inputs["image_files"]] if inputs.get("image_files") is not None else None,
             )
-        except RuntimeError as e:
-            if cancel.is_cancelled() or "cancelled" in str(e).lower():
-                return ToolResult(status="cancelled", message=str(e))
+            cancel.raise_if_cancelled()
+        except RuntimeError:
+            if cancel.is_cancelled():
+                return ToolResult(status="cancelled", message="已取消")
             raise
         masks_dir = Path(out_dir) / "masks"
         context.set_last_mask_dir(masks_dir)
@@ -133,7 +131,9 @@ class PreviewTool:
             str(inputs["checkpoint_path"]),
             str(inputs["image_path"]),
             bool(inputs.get("no_cuda", False)),
+            cancel=cancel.is_cancelled,
         )
+        cancel.raise_if_cancelled()
         return ToolResult(
             status="success",
             message="预览完成",

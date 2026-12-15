@@ -7,6 +7,8 @@ from typing import List, Tuple
 
 import numpy as np
 
+from plant_phenotype.gui.i18n import set_text, tr
+
 from PyQt6.QtCore import Qt, QSettings
 from PyQt6.QtGui import QWheelEvent, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
@@ -85,7 +87,7 @@ class _CollapsibleGroupBox(QWidget):
 
     def _on_toggle(self, checked: bool) -> None:
         self._content.setVisible(checked)
-        self._toggle_btn.setText(f"{'▼' if checked else '▶'}  {self._title}")
+        self._toggle_btn.setText(f"{'▼' if checked else '▶'}  {tr(self._title)}")
 
     def setLayout(self, layout) -> None:  # type: ignore[override]
         """把 layout 中的所有条目迁移到内部 _layout，避免 Qt 的 setLayout 重复赋值限制。"""
@@ -172,10 +174,9 @@ class RootPhenotypeTab(QWidget):
         path_ly.setSpacing(6)
         path_ly.addWidget(QLabel("掩码图像:"))
         self._path_edit = QLineEdit()
-        self._path_edit.setPlaceholderText("选择单张掩码图像")
         self._path_edit.editingFinished.connect(self._on_path_changed)
         path_ly.addWidget(self._path_edit)
-        btn_file = QPushButton("选择文件...")
+        btn_file = QPushButton("选择文件")
         btn_file.clicked.connect(self._browse_file)
         path_ly.addWidget(btn_file)
         param_layout.addWidget(path_grp)
@@ -253,7 +254,8 @@ class RootPhenotypeTab(QWidget):
         self._connect_angle_tol = _NoWheelDoubleSpinBox()
         self._connect_angle_tol.setRange(5, 90)
         self._connect_angle_tol.setValue(_DEFAULTS["connect_angle_tol_deg"])
-        conn_ly.addRow("角度容差(度):", self._connect_angle_tol)
+        self._connect_angle_tol.setSuffix("°")
+        conn_ly.addRow("角度容差:", self._connect_angle_tol)
         self._connect_min_gap = _NoWheelDoubleSpinBox()
         self._connect_min_gap.setRange(0.5, 50)
         self._connect_min_gap.setValue(_DEFAULTS["connect_min_gap"])
@@ -274,7 +276,7 @@ class RootPhenotypeTab(QWidget):
         self._spur_max = _NoWheelSpinBox()
         self._spur_max.setRange(0, 64)
         self._spur_max.setValue(int(_DEFAULTS.get("spur_max_length", 8)))
-        self._spur_max.setToolTip("删除叶到分叉前长度 ≤ 该值的短毛刺；0 关闭。可减少根毛交点、加速建图")
+        self._spur_max.setToolTip("设为 0 时保留全部毛刺")
         topo_ly.addRow("短毛刺剪枝长度:", self._spur_max)
         topo_grp.setLayout(topo_ly)
         param_layout.addWidget(topo_grp)
@@ -300,14 +302,9 @@ class RootPhenotypeTab(QWidget):
         primary_grp = _CollapsibleGroupBox("分叉竞争主根", collapsed=True)
         pri_ly = QFormLayout()
 
-        self._primary_enabled = QCheckBox("启用（多主根 / 递归分级）")
+        self._primary_enabled = QCheckBox("启用递归分级")
         self._primary_enabled.setChecked(_DEFAULTS["primary_enabled"])
-        self._primary_enabled.setToolTip(
-            "开启后以分叉竞争取代「全局最长路径」：\n"
-            "在每个分叉点按粗细·子树·连续性得分竞争，\n"
-            "得分 ≥ τ × 最高分的边均视为主干延续（多赢家），\n"
-            "直根系只有一条赢，须根系可同时多条赢。"
-        )
+        self._primary_enabled.setToolTip("按分叉得分识别多条主根")
         pri_ly.addRow(self._primary_enabled)
 
         self._primary_tau = _NoWheelDoubleSpinBox()
@@ -345,7 +342,7 @@ class RootPhenotypeTab(QWidget):
         self._primary_max_level = _NoWheelSpinBox()
         self._primary_max_level.setRange(1, 8)
         self._primary_max_level.setValue(_DEFAULTS["primary_max_level"])
-        self._primary_max_level.setToolTip("递归分级最大层数（1=仅主根，3=主根+二级+三级）")
+        self._primary_max_level.setToolTip("设为 1 时仅保留主根")
         pri_ly.addRow("最大分级层数:", self._primary_max_level)
 
         self._primary_diam_ratio = _NoWheelDoubleSpinBox()
@@ -420,7 +417,7 @@ class RootPhenotypeTab(QWidget):
             self._dataset_panel = DatasetSamplePanel(
                 self._platform_app.datasets, self,
                 sample_filter=lambda s: s.has_annotation,
-                empty_hint="当前数据集还没有带掩码的样本",
+                empty_hint="暂无带掩码的样本",
                 default_display="mask",
             )
             self._dataset_panel.sampleSelected.connect(self._on_dataset_sample_selected)
@@ -451,14 +448,14 @@ class RootPhenotypeTab(QWidget):
         top_layout.setSpacing(4)
         top_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        btn_pick = QPushButton("选择掩码...")
+        btn_pick = QPushButton("选择掩码")
         btn_pick.setToolTip("选择单张掩码图像文件")
         btn_pick.clicked.connect(self._browse_file)
         top_layout.addWidget(btn_pick)
 
         self._preprocess_btn = QPushButton("预处理")
         self._preprocess_btn.setProperty("mdRole", "filled")
-        self._preprocess_btn.setToolTip("加载并预处理当前掩码，完成后请在图上点击根所在位置")
+        self._preprocess_btn.setToolTip("预处理当前掩码")
         self._preprocess_btn.clicked.connect(self._on_preprocess)
         top_layout.addWidget(self._preprocess_btn)
 
@@ -471,7 +468,7 @@ class RootPhenotypeTab(QWidget):
 
         self._correct_main_btn = QPushButton("校正主根")
         self._correct_main_btn.setToolTip(
-            "拖拽描绘主根轨迹，松手即应用；按住 Shift 松手可多段，再 Ctrl+F 确认；Ctrl+C 撤销上次校正"
+            "Shift 分段 · Ctrl+F 确认 · Ctrl+C 撤销"
         )
         self._correct_main_btn.clicked.connect(self._on_start_main_root_correction)
         top_layout.addWidget(self._correct_main_btn)
@@ -485,15 +482,15 @@ class RootPhenotypeTab(QWidget):
         sep1.setMaximumHeight(48)
         top_layout.addWidget(sep1)
 
-        self._export_csv_btn = QPushButton("导出 CSV...")
+        self._export_csv_btn = QPushButton("导出 CSV")
         self._export_csv_btn.clicked.connect(self._export_csv)
         self._export_csv_btn.setEnabled(False)
         top_layout.addWidget(self._export_csv_btn)
-        self._export_xlsx_btn = QPushButton("导出 Excel...")
+        self._export_xlsx_btn = QPushButton("导出 Excel")
         self._export_xlsx_btn.clicked.connect(self._export_xlsx)
         self._export_xlsx_btn.setEnabled(False)
         top_layout.addWidget(self._export_xlsx_btn)
-        self._export_fig_btn = QPushButton("导出可视化图...")
+        self._export_fig_btn = QPushButton("导出可视化图")
         self._export_fig_btn.clicked.connect(self._export_visualization)
         self._export_fig_btn.setEnabled(False)
         top_layout.addWidget(self._export_fig_btn)
@@ -508,9 +505,7 @@ class RootPhenotypeTab(QWidget):
 
         top_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
 
-        self._status_label = QLabel(
-            "请在右侧选择工作目录并在树中打开掩码，或左侧填写路径。← → 切换同级掩码；选图后点「预处理」。"
-        )
+        self._status_label = QLabel()
         self._status_label.setWordWrap(True)
         self._status_label.setProperty("mdRole", "status")
 
@@ -602,8 +597,8 @@ class RootPhenotypeTab(QWidget):
         if not Path(start).exists():
             start = str(Path.home())
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择掩码图像", start,
-            "图像 (*.png *.jpg *.jpeg *.tif *.tiff);;All (*)",
+            self, tr("选择掩码图像"), start,
+            tr("图像 (*.png *.jpg *.jpeg *.tif *.tiff);;All (*)"),
         )
         if path:
             self._leave_dataset_mode()
@@ -652,7 +647,7 @@ class RootPhenotypeTab(QWidget):
             mask_path = self._dataset_mask_file(ds, sample, self._class_combo.currentData())
             image_path = ds.abs(sample.image)
         except Exception as e:
-            QMessageBox.warning(self, "数据集", f"无法读取样本掩码:\n{e}")
+            QMessageBox.warning(self, tr("数据集"), tr("无法读取样本掩码:\n{}", e))
             return
         self._current_sample = (dataset_id, sample_id)
         self._dataset_image_path = image_path if image_path.is_file() else None
@@ -663,7 +658,7 @@ class RootPhenotypeTab(QWidget):
     def _dataset_mask_file(self, ds, sample, class_id) -> Path:
         """返回供根系分析读取的二值掩码文件；单前景类别的语义掩码直接使用，否则按类别导出到缓存。"""
         if class_id is None:
-            raise ValueError("数据集未定义前景类别")
+            raise ValueError(tr("数据集未定义前景类别"))
         fg_ids = [c.id for c in ds.meta.foreground_classes]
         if ds.meta.task_type == "semantic" and sample.mask and fg_ids == [class_id]:
             path = ds.abs(sample.mask)
@@ -673,7 +668,7 @@ class RootPhenotypeTab(QWidget):
         if sample.instances:
             masks = [m for rec, m in ds.instance_masks(sample) if rec.class_id == class_id]
             if not masks:
-                raise ValueError(f"该样本没有类别 {class_id} 的实例")
+                raise ValueError(tr("该样本没有类别 {} 的实例", class_id))
             fg = np.logical_or.reduce(masks)
         else:
             index = ds.load_index_mask(sample)
@@ -755,7 +750,7 @@ class RootPhenotypeTab(QWidget):
             self.canvas.set_seed_markers([])
             self.canvas.set_preview(None)
             self._stats_panel.set_result(None)
-            self._status_label.setText("请选择掩码图像并点击「预处理」")
+            set_text(self._status_label, "未选择掩码")
             return
         p = Path(raw)
         if not p.is_file():
@@ -764,7 +759,7 @@ class RootPhenotypeTab(QWidget):
             self.canvas.set_seed_markers([])
             self.canvas.set_preview(None)
             self._stats_panel.set_result(None)
-            self._status_label.setText("请选择有效的掩码文件")
+            set_text(self._status_label, "请选择有效的掩码文件")
             return
         self._current_path = p
         self._current_result = None
@@ -776,7 +771,7 @@ class RootPhenotypeTab(QWidget):
         self.canvas.set_seed_markers([])
         self._stats_panel.set_result(None)
         self._update_preview()
-        self._status_label.setText("已选图像，请点击「预处理」")
+        set_text(self._status_label, "待预处理")
         self._export_csv_btn.setEnabled(False)
         self._export_xlsx_btn.setEnabled(False)
         self._export_fig_btn.setEnabled(False)
@@ -827,8 +822,8 @@ class RootPhenotypeTab(QWidget):
     def _on_preprocess(self) -> None:
         """预处理：run_one(seeds=[], batch_mode=False) → 得到 partial，等待用户点选根。"""
         if not self._current_path:
-            self._status_label.setText("请先选择掩码图像")
-            QMessageBox.warning(self, "预处理", "请先选择掩码图像。")
+            set_text(self._status_label, "请先选择掩码图像")
+            QMessageBox.warning(self, tr("预处理"), tr("请先选择掩码图像。"))
             return
         self._selected_seeds = []
         self.canvas.set_seed_markers([])
@@ -869,7 +864,7 @@ class RootPhenotypeTab(QWidget):
         if state.id != self._task_id:
             return
         for line in state.logs[self._task_logs_shown:]:
-            self._status_label.setText(line)
+            set_text(self._status_label, line)
         self._task_logs_shown = len(state.logs)
         if state.status not in ("success", "failed", "cancelled"):
             return
@@ -890,9 +885,9 @@ class RootPhenotypeTab(QWidget):
         mask = getattr(res, "mask", None)
         mask_empty = mask is None or (hasattr(mask, "size") and mask.size == 0)
         if res.error or mask_empty:
-            msg = (res.error if isinstance(res.error, str) else "点选区域无效或为空") or "点选区域无效或为空"
-            self._status_label.setText("分析出错: " + msg[:80])
-            QMessageBox.warning(self, "分析", "分析过程出错:\n" + msg[:500])
+            msg = (res.error if isinstance(res.error, str) else tr("点选区域无效或为空")) or tr("点选区域无效或为空")
+            set_text(self._status_label, "分析出错: {}", msg[:80])
+            QMessageBox.warning(self, tr("分析"), tr("分析过程出错:\n") + msg[:500])
             return
         if not res.error and getattr(res, "G", None) is not None and self._last_corrected_stroke:
             corrected = get_facade().correct_main_root(
@@ -910,11 +905,11 @@ class RootPhenotypeTab(QWidget):
         self._stats_panel.set_result(res)
         err_msg = (res.error if isinstance(getattr(res, "error", None), str) else None) or ""
         if err_msg:
-            self._status_label.setText("分析出错: " + err_msg[:80])
-            QMessageBox.warning(self, "分析", "分析过程出错:\n" + err_msg[:500])
+            set_text(self._status_label, "分析出错: {}", err_msg[:80])
+            QMessageBox.warning(self, tr("分析"), tr("分析过程出错:\n") + err_msg[:500])
         elif getattr(res, "skeleton", None) is None:
             self._preprocessed_mask = res.mask
-            self._status_label.setText("请点击根所在位置（可多选，可撤销）")
+            set_text(self._status_label, "待选根")
         else:
             n = len(self._selected_seeds)
             # 提取根系数量与主根长度，显示结果摘要（需求 3.3）
@@ -928,9 +923,7 @@ class RootPhenotypeTab(QWidget):
                         main_root_length = float(val)
                     except (TypeError, ValueError):
                         pass
-            self._status_label.setText(
-                f"分析完成 | 检测到根系: {root_count} 条 | 主根长度: {main_root_length:.2f} px"
-            )
+            set_text(self._status_label, "根系 {} 条 · 主根长度 {:.2f} px", root_count, main_root_length)
             self._export_csv_btn.setEnabled(True)
             self._export_xlsx_btn.setEnabled(True)
             self._export_fig_btn.setEnabled(True)
@@ -939,8 +932,8 @@ class RootPhenotypeTab(QWidget):
         """后台线程发生未处理异常时的 UI 回调（需求 6.1, 6.2, 6.3）。"""
         self._progress_bar.hide()
         self._preprocess_btn.setEnabled(True)
-        self._status_label.setText(f"分析出错: {msg[:80]}")
-        QMessageBox.critical(self, "分析失败", msg)
+        set_text(self._status_label, "分析出错: {}", msg[:80])
+        QMessageBox.critical(self, tr("分析失败"), msg)
 
     def _on_root_pixel_clicked(self, row: int, col: int) -> None:
         """用户点击图上根位置：加入种子并重新分析（选中的连通域并集）。"""
@@ -954,12 +947,12 @@ class RootPhenotypeTab(QWidget):
 
     def _on_start_main_root_correction(self) -> None:
         if self._current_result is None or getattr(self._current_result, "G", None) is None:
-            QMessageBox.information(self, "校正主根", "请先完成当前图像分析（点选根并得到结果）后再校正主根。")
+            QMessageBox.information(self, tr("校正主根"), tr("请先完成根系分析。"))
             return
         self._main_root_correction_mode = True
         self.canvas.set_stroke_mode(True)
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
-        self._status_label.setText("校正主根：沿主根拖拽描绘，松手即应用；Shift+松手可多段后 Ctrl+F 确认")
+        set_text(self._status_label, "正在校正主根")
 
     def _on_shortcut_stroke_confirm(self) -> None:
         if self._main_root_correction_mode:
@@ -967,7 +960,7 @@ class RootPhenotypeTab(QWidget):
 
     def _on_shortcut_stroke_undo(self) -> None:
         if self._main_root_correction_mode and self.canvas.undo_last_stroke_segment():
-            self._status_label.setText("已撤销上一段描绘")
+            set_text(self._status_label, "已撤销上一段描绘")
             return
         # 非描绘中：撤销上次主根校正
         if self._result_before_correction is not None:
@@ -978,28 +971,26 @@ class RootPhenotypeTab(QWidget):
             self.canvas.set_seed_markers(list(self._selected_seeds))
             self._stats_panel.set_result(self._current_result)
             self._main_root_correction_mode = False
-            self._status_label.setText("已撤销上次主根校正")
+            set_text(self._status_label, "已撤销上次主根校正")
             return
         if self._main_root_correction_mode:
-            self._status_label.setText("无可撤销的描绘段")
+            set_text(self._status_label, "无可撤销的描绘段")
 
     def _on_stroke_segments_changed(self, n: int) -> None:
         if self._main_root_correction_mode:
-            self._status_label.setText(
-                "校正主根：已描绘 %d 段，可继续 Shift+拖拽；Ctrl+F 确认，Ctrl+C 撤销上一段" % n
-            )
+            set_text(self._status_label, "已描绘 {} 段", n)
 
     def _on_main_root_stroke_confirm_invalid(self) -> None:
         QMessageBox.information(
             self,
-            "校正主根",
-            "点数不足或尚未描绘有效轨迹。\n请沿主根拖拽（采样点不少于 2 个）；多段时按住 Shift 松手累积，再 Ctrl+F 确认。",
+            tr("校正主根"),
+            tr("轨迹至少需要两个采样点。"),
         )
 
     def _on_main_root_stroke_confirmed(self, points: list) -> None:
         self._main_root_correction_mode = False
         if not points or self._current_result is None:
-            self._status_label.setText("已选根时可继续点选或撤销")
+            set_text(self._status_label, "已退出校正")
             return
         self._result_before_correction = self._current_result
         new_result = get_facade().correct_main_root(
@@ -1013,16 +1004,16 @@ class RootPhenotypeTab(QWidget):
             self.canvas.set_result(new_result)
             self.canvas.set_seed_markers(list(self._selected_seeds))
             self._stats_panel.set_result(new_result)
-            self._status_label.setText("主根已按描绘轨迹更新（Ctrl+C 可撤销本次校正；后续点选其它根仍保留）")
+            set_text(self._status_label, "主根已更新")
         else:
             self._result_before_correction = None
-            self._status_label.setText("校正失败，请沿主根骨架拖拽描绘轨迹后重试")
-            QMessageBox.information(self, "校正主根", "校正失败，请沿主根骨架拖拽描绘轨迹后重试。")
+            set_text(self._status_label, "校正失败，请沿主根骨架拖拽描绘轨迹后重试")
+            QMessageBox.information(self, tr("校正主根"), tr("校正失败，请沿主根骨架拖拽描绘轨迹后重试。"))
 
     def _on_undo_root(self) -> None:
         """撤销上次点选：若已无选根则显示预处理图；否则用剩余种子重新分析。"""
         if not self._selected_seeds:
-            self._status_label.setText("当前无已选根")
+            set_text(self._status_label, "当前无已选根")
             return
         self._selected_seeds.pop()
         self.canvas.set_seed_markers(list(self._selected_seeds))
@@ -1038,16 +1029,16 @@ class RootPhenotypeTab(QWidget):
             self._export_csv_btn.setEnabled(False)
             self._export_xlsx_btn.setEnabled(False)
             self._export_fig_btn.setEnabled(False)
-            self._status_label.setText("请点击根所在位置（可多选，可撤销）")
+            set_text(self._status_label, "待选根")
             return
         self._start_root_analysis(list(self._selected_seeds))
 
     def _export_csv(self) -> None:
         if self._current_result is None or getattr(self._current_result, "skeleton", None) is None:
-            QMessageBox.information(self, "导出", "请先点选根并完成分析后再导出。")
+            QMessageBox.information(self, tr("导出"), tr("请先完成根系分析。"))
             return
         start = str(QSettings().value("last_dir/root_export", str(Path.home())))
-        path, _ = QFileDialog.getSaveFileName(self, "导出 CSV", start, "CSV (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("导出 CSV"), start, "CSV (*.csv)")
         if not path:
             return
         QSettings().setValue("last_dir/root_export", str(Path(path).parent))
@@ -1055,18 +1046,18 @@ class RootPhenotypeTab(QWidget):
             sdf = getattr(self._current_result, "summary_df", None)
             if sdf is not None and not sdf.empty:
                 sdf.to_csv(path, index=False, encoding="utf-8-sig")
-                QMessageBox.information(self, "导出", f"已保存: {path}")
+                QMessageBox.information(self, tr("导出"), tr("已保存: {}", path))
             else:
-                QMessageBox.warning(self, "导出", "无汇总数据可导出。")
+                QMessageBox.warning(self, tr("导出"), tr("无汇总数据可导出。"))
         except Exception as e:
-            QMessageBox.critical(self, "导出失败", str(e))
+            QMessageBox.critical(self, tr("导出失败"), str(e))
 
     def _export_xlsx(self) -> None:
         if self._current_result is None or getattr(self._current_result, "skeleton", None) is None:
-            QMessageBox.information(self, "导出", "请先点选根并完成分析后再导出。")
+            QMessageBox.information(self, tr("导出"), tr("请先完成根系分析。"))
             return
         start = str(QSettings().value("last_dir/root_export", str(Path.home())))
-        path, _ = QFileDialog.getSaveFileName(self, "导出 Excel", start, "Excel (*.xlsx)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("导出 Excel"), start, "Excel (*.xlsx)")
         if not path:
             return
         QSettings().setValue("last_dir/root_export", str(Path(path).parent))
@@ -1079,27 +1070,27 @@ class RootPhenotypeTab(QWidget):
                     sdf.to_excel(writer, sheet_name="汇总", index=False)
                 if ddf is not None and not ddf.empty:
                     ddf.to_excel(writer, sheet_name="明细", index=False)
-            QMessageBox.information(self, "导出", f"已保存: {path}")
+            QMessageBox.information(self, tr("导出"), tr("已保存: {}", path))
         except ImportError:
-            QMessageBox.critical(self, "导出失败", "请安装 pandas 与 openpyxl: pip install pandas openpyxl")
+            QMessageBox.critical(self, tr("导出失败"), tr("请安装 pandas 与 openpyxl: pip install pandas openpyxl"))
         except Exception as e:
-            QMessageBox.critical(self, "导出失败", str(e))
+            QMessageBox.critical(self, tr("导出失败"), str(e))
 
     def _export_visualization(self) -> None:
         if self._current_result is None or getattr(self._current_result, "skeleton", None) is None:
-            QMessageBox.information(self, "导出", "请先点选根并完成分析后再导出。")
+            QMessageBox.information(self, tr("导出"), tr("请先完成根系分析。"))
             return
         start = str(QSettings().value("last_dir/root_export", str(Path.home())))
-        path, _ = QFileDialog.getSaveFileName(self, "导出图像", start, "PNG (*.png)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("导出图像"), start, "PNG (*.png)")
         if not path:
             return
         QSettings().setValue("last_dir/root_export", str(Path(path).parent))
         try:
             opts = self._get_display_options()
             get_facade().export_figure(self._current_result, path, display_options=opts)
-            QMessageBox.information(self, "导出", f"已保存: {path}")
+            QMessageBox.information(self, tr("导出"), tr("已保存: {}", path))
         except Exception as e:
-            QMessageBox.critical(self, "导出失败", str(e))
+            QMessageBox.critical(self, tr("导出失败"), str(e))
 
     def _restore_defaults(self) -> None:
         self._morph_kernel.setValue(_DEFAULTS["morph_kernel_size"])
@@ -1126,13 +1117,9 @@ class RootPhenotypeTab(QWidget):
         self._primary_max_level.setValue(_DEFAULTS["primary_max_level"])
         self._primary_diam_ratio.setValue(_DEFAULTS["primary_diameter_ratio_min"])
         self._primary_diam_floor.setValue(_DEFAULTS["primary_diameter_floor"])
-        QMessageBox.information(self, "恢复默认", "已恢复 config/root_phenotype 默认值。")
+        QMessageBox.information(self, tr("恢复默认"), tr("已恢复 config/root_phenotype 默认值。"))
 
     def wait_workers(self) -> None:
         """关闭前等待后台分析线程结束，避免 QThread destroyed while still running。"""
         if self._task_id is not None:
             self._platform_app.tasks.wait_task(self._task_id)
-
-
-def build_root_phenotype_tab(app=None, parent=None) -> QWidget:
-    return RootPhenotypeTab(parent, platform_app=app)

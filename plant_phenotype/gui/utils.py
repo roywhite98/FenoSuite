@@ -1,6 +1,8 @@
 from __future__ import annotations
 from pathlib import Path
 from typing import Iterable, Optional
+from plant_phenotype.gui.i18n import tr
+
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import (
     QWidget, QDialog, QVBoxLayout, QPlainTextEdit,
@@ -46,15 +48,15 @@ def show_yaml_editor_dialog(parent: QWidget, path: str | Path) -> None:
     """
     path = Path(path)
     if not path.is_file():
-        QMessageBox.warning(parent, "预览 YAML", f"配置文件不存在:\n{path}")
+        QMessageBox.warning(parent, tr("预览 YAML"), tr("配置文件不存在:\n{}", path))
         return
     try:
         text = path.read_text(encoding="utf-8")
     except Exception as e:
-        QMessageBox.warning(parent, "预览 YAML", f"无法读取文件: {e}")
+        QMessageBox.warning(parent, tr("预览 YAML"), tr("无法读取文件: {}", e))
         return
     dlg = QDialog(parent)
-    dlg.setWindowTitle(f"编辑配置 — {path.name}")
+    dlg.setWindowTitle(tr("编辑配置 — {}", path.name))
     dlg.setMinimumSize(520, 400)
     layout = QVBoxLayout(dlg)
     te = QPlainTextEdit()
@@ -66,9 +68,9 @@ def show_yaml_editor_dialog(parent: QWidget, path: str | Path) -> None:
     def do_save():
         try:
             path.write_text(te.toPlainText(), encoding="utf-8")
-            QMessageBox.information(dlg, "保存", f"已保存: {path}")
+            QMessageBox.information(dlg, tr("保存"), tr("已保存: {}", path))
         except Exception as e:
-            QMessageBox.warning(dlg, "保存失败", str(e))
+            QMessageBox.warning(dlg, tr("保存失败"), str(e))
     btns.button(QDialogButtonBox.StandardButton.Save).clicked.connect(do_save)
     btns.button(QDialogButtonBox.StandardButton.Close).clicked.connect(dlg.close)
     layout.addWidget(btns)

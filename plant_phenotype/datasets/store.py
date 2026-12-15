@@ -93,12 +93,12 @@ class DatasetSummary:
     def has_splits(self) -> bool:
         return any(self.n_splits.get(s) for s in SPLITS)
 
-    def split_text(self) -> str:
+    def split_text(self, translate=str) -> str:
         """如 “训练集 70 · 验证集 20 · 测试集 10 · 未划分 3”；没有划分时为空。"""
         if not self.has_splits:
             return ""
         keys = [s for s in SPLITS if self.n_splits.get(s)] + ([""] if self.n_splits.get("") else [])
-        return " · ".join(f"{split_label(k or None)} {self.n_splits[k]}" for k in keys)
+        return " · ".join(f"{translate(split_label(k or None))} {self.n_splits[k]}" for k in keys)
 
 
 def allocate_counts(n: int, ratios: Mapping[str, float]) -> dict[str, int]:
@@ -223,11 +223,11 @@ class Dataset:
     def protection_reason(self) -> str | None:
         """当前二值化的标注/训练功能不能安全写入或使用本数据集时返回原因。"""
         if self.meta.task_type == "instance":
-            return "实例分割数据集：当前标注与训练功能只支持二值语义掩码，为保留实例信息已禁止写入。"
+            return "实例分割数据集不支持二值标注与训练。"
         fg = self.meta.foreground_classes
         if len(fg) > 1:
             names = "、".join(c.name for c in fg)
-            return f"多类别语义数据集（{names}）：当前标注与训练功能会把类别合并为二值，已禁止写入。"
+            return f"多类别数据集不支持二值标注与训练。前景类别：{names}。"
         return None
 
     def binary_foreground_class(self) -> LabelClass:
