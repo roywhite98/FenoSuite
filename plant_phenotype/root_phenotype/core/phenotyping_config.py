@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 
 def _load_defaults() -> Dict[str, Any]:
@@ -94,6 +94,8 @@ class PhenotypingConfig:
     primary_diameter_ratio_min: float = 0.3
     primary_diameter_floor: float = 1.0
     primary_normalize_score: bool = True
+    mm_per_pixel: Optional[float] = None
+    diameter_bins: Optional[Tuple[float, ...]] = None
 
     def as_dict(self) -> Dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}

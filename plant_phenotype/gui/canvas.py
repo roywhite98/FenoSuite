@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import Callable, Optional, Tuple
 
 import numpy as np
-from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal, QEventLoop, QEvent
+from PyQt6.QtCore import Qt, QRectF, QPointF, pyqtSignal, QEvent
 from PyQt6.QtGui import (
     QImage,
     QPixmap,
+    qRgb,
     QPainter,
     QColor,
     QPen,
@@ -22,9 +23,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QGraphicsView,
     QGraphicsScene,
-    QGraphicsPixmapItem,
     QGraphicsItem,
-    QApplication,
 )
 
 from plant_phenotype.annotation.facade import AnnotationLayer, BrushShape, get_facade
@@ -38,6 +37,7 @@ class BrushPreviewItem(QGraphicsItem):
         self._brush_size = brush_size
         self._shape = shape
         self._is_erase = is_erase
+        self.color = QColor(0, 160, 0)
         self.setZValue(100)
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setAcceptHoverEvents(False)
@@ -58,7 +58,7 @@ class BrushPreviewItem(QGraphicsItem):
         if self._is_erase:
             pen = QPen(QColor(220, 50, 50), 2)
         else:
-            pen = QPen(QColor(0, 160, 0), 2)
+            pen = QPen(self.color, 2)
         pen.setCosmetic(True)  # 边宽固定为 2 像素，不随缩放变粗
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -109,29 +109,72 @@ class Sam2PointPreviewItem(QGraphicsItem):
         painter.drawEllipse(QRectF(-r, -r, 2 * r, 2 * r))
 
 
+def _draw_pixels(painter: QPainter, image: QImage, rect: QRectF) -> None:
+    # 对齐原图像素边缘，缩放时保持底图与标注的像素中心一致。
+    pixels = QRectF(rect.toAlignedRect())
+    smooth = painter.testRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+    painter.drawImage(pixels, image, pixels)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, smooth)
+
+
+class _ImageItem(QGraphicsItem):
+    """直接使用原图缓冲区，避免切图时再转换一份全尺寸 QPixmap。"""
+
+    def __init__(self, image: QImage):
+        super().__init__()
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption)
+        self.image = image
+        self.black = False
+
+    def set_image(self, image: QImage) -> None:
+        if self.image.size() != image.size():
+            self.prepareGeometryChange()
+        self.image = image
+        self.black = False
+        self.update()
+
+    def boundingRect(self) -> QRectF:
+        return QRectF(self.image.rect())
+
+    def paint(self, painter: QPainter, option, widget) -> None:
+        rect = self.boundingRect().intersected(option.exposedRect)
+        if self.black:
+            painter.fillRect(rect, Qt.GlobalColor.black)
+        elif not rect.isEmpty():
+            _draw_pixels(painter, self.image, rect)
+
+
 class AnnotationGraphicsItem(QGraphicsItem):
     def __init__(self, layer: AnnotationLayer):
         super().__init__()
         self.layer = layer
         self.setZValue(10)
-        # 避免场景缓存旧位图；标注数据每帧从 layer 读取
-        self.setCacheMode(QGraphicsItem.CacheMode.NoCache)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption)
+        self._colors = None
 
     def boundingRect(self) -> QRectF:
         return QRectF(0, 0, self.layer.width, self.layer.height)
 
     def paint(self, painter: QPainter, option, widget) -> None:
-        arr = self.layer.get_data_readonly()
-        if not arr.flags.c_contiguous:
-            arr = np.ascontiguousarray(arr)
-        h, w = arr.shape[:2]
-        if w <= 0 or h <= 0:
+        rect = self.boundingRect().intersected(option.exposedRect)
+        if rect.isEmpty():
             return
-        # 与 _load_qimage 一致：先 copy，避免 QImage 挂 numpy 缓冲区在部分环境下不绘制/花屏
-        qimg = QImage(arr.data, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        painter.drawImage(0, 0, qimg)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        arr = self.layer.get_display_data()
+        if arr is None:
+            return
+        # 标注层持有连续数组，QImage 仅在本次同步绘制期间借用它。
+        h, w = arr.shape[:2]
+        fmt = QImage.Format.Format_Indexed8 if arr.ndim == 2 else QImage.Format.Format_RGBA8888
+        image = QImage(arr.data, w, h, arr.strides[0], fmt)
+        if arr.ndim == 2:
+            if self._colors is not self.layer.class_colors:
+                self._colors = self.layer.class_colors
+                self._table = [0] * (int(max(self._colors)) + 1)
+                for cid, rgb in self._colors.items():
+                    self._table[cid] = qRgb(*rgb)
+            image.setColorTable(self._table)
+        _draw_pixels(painter, image, rect)
 
 
 def _make_fill_cursor() -> QCursor:
@@ -172,15 +215,16 @@ class CanvasView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self._base_item: Optional[QGraphicsPixmapItem] = None
+        self._base_item: Optional[_ImageItem] = None
         self._base_image_np: Optional[np.ndarray] = None
-        self._overlay_item: Optional[QGraphicsPixmapItem] = None
+        self._overlay_item: Optional[_ImageItem] = None
         self._annotation_item: Optional[AnnotationGraphicsItem] = None
         self._annotation_layer: Optional[AnnotationLayer] = None
         self._annotation_opacity: float = 1.0
         self._last_pos: Optional[QPointF] = None
         self._brush_size = 20
         self._brush_shape = BrushShape.CIRCLE
+        self._pointer_mode = False
         self._is_erase = False
         self._is_fill = False
         self._is_otsu_fill = False
@@ -210,44 +254,22 @@ class CanvasView(QGraphicsView):
         self._on_before_edit = cb
 
     def set_image(self, qimg: QImage, base_image_np: Optional[np.ndarray] = None) -> None:
-        pix = QPixmap.fromImage(qimg)
         if self._base_item is None:
-            self._base_item = QGraphicsPixmapItem(pix)
-            self._base_item.setZValue(0)
+            self._base_item = _ImageItem(qimg)
             self.scene().addItem(self._base_item)
         else:
-            self._base_item.setPixmap(pix)
+            self._base_item.set_image(qimg)
         w, h = qimg.width(), qimg.height()
         self._base_image_np = base_image_np
         self._scene_rect = QRectF(0, 0, w, h)
         self.scene().setSceneRect(self._scene_rect)
-        if self._overlay_item:
-            self._overlay_item.setVisible(False)
-        if self._annotation_layer is not None:
-            self._annotation_layer.clear()
-            self._annotation_layer = get_facade().new_annotation_layer(w, h)
-        else:
-            self._annotation_layer = get_facade().new_annotation_layer(w, h)
-        if self._annotation_item:
-            self.scene().removeItem(self._annotation_item)
-        self._annotation_item = AnnotationGraphicsItem(self._annotation_layer)
-        self._annotation_item.setOpacity(self._annotation_opacity)
-        self.scene().addItem(self._annotation_item)
-        if self._brush_preview_item is None:
-            self._brush_preview_item = BrushPreviewItem(
-                self._brush_size, self._brush_shape, self._is_erase
-            )
-            self.scene().addItem(self._brush_preview_item)
+        self.set_overlay(None)
+        self._last_pos = None
+        self.set_annotation_layer(get_facade().new_annotation_layer(w, h))
         self._brush_preview_item.set_brush(self._brush_size, self._brush_shape, self._is_erase)
         self._brush_preview_item.setVisible(False)
-        if self._sam2_point_preview_item is None:
-            self._sam2_point_preview_item = Sam2PointPreviewItem(
-                self._sam2_point_radius, self._sam2_positive_point
-            )
-            self.scene().addItem(self._sam2_point_preview_item)
-        else:
-            self._sam2_point_preview_item.set_radius(self._sam2_point_radius)
-            self._sam2_point_preview_item.set_positive(self._sam2_positive_point)
+        self._sam2_point_preview_item.set_radius(self._sam2_point_radius)
+        self._sam2_point_preview_item.set_positive(self._sam2_positive_point)
         self._sam2_point_preview_item.setVisible(False)
         self.fitInView(self._scene_rect, Qt.AspectRatioMode.KeepAspectRatio)
 
@@ -257,21 +279,27 @@ class CanvasView(QGraphicsView):
             return False
         if qimg.width() != int(self._scene_rect.width()) or qimg.height() != int(self._scene_rect.height()):
             return False
-        self._base_item.setPixmap(QPixmap.fromImage(qimg))
+        self._base_item.set_image(qimg)
         return True
+
+    def set_black_background(self, enabled: bool) -> None:
+        """仅显示掩码时直接填充黑底，保留原图供标注工具使用。"""
+        if self._base_item is not None and self._base_item.black != enabled:
+            self._base_item.black = enabled
+            self._base_item.update()
 
     def set_overlay(self, qimg: Optional[QImage], opacity: float = 0.5) -> None:
         if qimg is None:
             if self._overlay_item:
-                self._overlay_item.setVisible(False)
+                self.scene().removeItem(self._overlay_item)
+                self._overlay_item = None
             return
-        pix = QPixmap.fromImage(qimg)
         if self._overlay_item is None:
-            self._overlay_item = QGraphicsPixmapItem(pix)
+            self._overlay_item = _ImageItem(qimg)
             self._overlay_item.setZValue(5)
             self.scene().addItem(self._overlay_item)
         else:
-            self._overlay_item.setPixmap(pix)
+            self._overlay_item.set_image(qimg)
         self._overlay_item.setOpacity(opacity)
         self._overlay_item.setVisible(True)
 
@@ -306,10 +334,12 @@ class CanvasView(QGraphicsView):
             self.scene().addItem(self._sam2_point_preview_item)
             self._sam2_point_preview_item.setVisible(False)
 
-    def refresh_annotation_display(self) -> None:
-        """标注数据在层内被修改（如加载 mask）后调用，强制重绘标注图元。"""
+    def refresh_annotation_display(self, rect: Optional[QRectF] = None) -> None:
+        """按原图坐标请求重绘。跳过完全越界的笔触，Qt 将空矩形视为全图。"""
         if self._annotation_item is not None:
-            self._annotation_item.update(self._scene_rect)
+            dirty = self._scene_rect if rect is None else self._scene_rect.intersected(rect)
+            if not dirty.isEmpty():
+                self._annotation_item.update(dirty)
 
     def set_annotation_opacity(self, opacity: float) -> None:
         """标注层透明度 0.0～1.0。"""
@@ -327,6 +357,11 @@ class CanvasView(QGraphicsView):
         """标注层是否可见。"""
         return self._annotation_item.isVisible() if self._annotation_item is not None else True
 
+    def set_brush_color(self, color) -> None:
+        if self._brush_preview_item is not None:
+            self._brush_preview_item.color = QColor(*color)
+            self._brush_preview_item.update()
+
     def set_brush_size(self, size: int) -> None:
         self._brush_size = max(1, min(200, size))
         self._update_cursor()
@@ -334,6 +369,12 @@ class CanvasView(QGraphicsView):
 
     def set_brush_shape(self, shape: BrushShape) -> None:
         self._brush_shape = shape
+        self._update_cursor()
+        self._update_brush_preview()
+
+    def set_pointer_mode(self, active: bool) -> None:
+        self._pointer_mode = active
+        self._last_pos = None
         self._update_cursor()
         self._update_brush_preview()
 
@@ -398,6 +439,9 @@ class CanvasView(QGraphicsView):
 
     def _update_cursor(self) -> None:
         """更新光标；笔刷/橡皮的圆由 BrushPreviewItem 绘制，此处仅设十字中心光标。"""
+        if self._pointer_mode:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
         if self._is_fill or self._is_otsu_fill or self._is_region_grow_fill:
             self.setCursor(_make_fill_cursor())
             return
@@ -417,7 +461,8 @@ class CanvasView(QGraphicsView):
         if self._brush_preview_item is None:
             return
         show_brush = (
-            not self._is_fill
+            not self._pointer_mode
+            and not self._is_fill
             and not self._is_otsu_fill
             and not self._is_region_grow_fill
             and not self._is_magic_wand
@@ -435,7 +480,8 @@ class CanvasView(QGraphicsView):
             self._brush_preview_item.setPos(pt)
 
         show_sam2 = (
-            self._is_sam2_mode
+            not self._pointer_mode
+            and self._is_sam2_mode
             and self._annotation_layer is not None
             and self._mouse_pos is not None
         )
@@ -460,7 +506,7 @@ class CanvasView(QGraphicsView):
         return self._scene_to_image(pos)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        if not self._pointer_mode and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             delta = event.angleDelta().y()
             step = max(1, abs(delta) // 30)
             if self._is_sam2_mode:
@@ -514,6 +560,9 @@ class CanvasView(QGraphicsView):
         if event.button() == Qt.MouseButton.MiddleButton:
             self._last_pos = event.position()
             return
+        if self._pointer_mode and event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.RightButton:
             if self._is_sam2_mode and self._annotation_layer is not None:
                 x, y = self._scene_to_image(event.position())
@@ -534,53 +583,37 @@ class CanvasView(QGraphicsView):
                 x, y = self._scene_to_image(event.position())
                 self.magicWandClicked.emit(x, y)
                 return
+            if self._on_before_edit:
+                self._on_before_edit()
+            x, y = self._scene_to_image(event.position())
             if self._is_fill:
-                x, y = self._scene_to_image(event.position())
-                if self._on_before_edit:
-                    self._on_before_edit()
-                self._annotation_layer.fill_at(
+                dirty = self._annotation_layer.fill_at(
                     x, y, self._is_erase,
                     base_image=self._base_image_np,
                     tolerance=self._fill_tolerance,
                 )
-                self._annotation_item.update(self._scene_rect)
-                if self._on_stroke_done:
-                    self._on_stroke_done()
             elif self._is_otsu_fill:
-                x, y = self._scene_to_image(event.position())
-                if self._on_before_edit:
-                    self._on_before_edit()
-                self._annotation_layer.fill_at_otsu(
+                dirty = self._annotation_layer.fill_at_otsu(
                     x, y, self._is_erase,
                     base_image=self._base_image_np,
                     threshold=self._otsu_threshold,
                 )
-                self._annotation_item.update(self._scene_rect)
-                if self._on_stroke_done:
-                    self._on_stroke_done()
             elif self._is_region_grow_fill:
-                x, y = self._scene_to_image(event.position())
-                if self._on_before_edit:
-                    self._on_before_edit()
-                self._annotation_layer.fill_at_region_growing(
+                dirty = self._annotation_layer.fill_at_region_growing(
                     x, y, self._is_erase,
                     base_image=self._base_image_np,
                     tolerance=self._region_grow_tolerance,
                 )
-                self._annotation_item.update(self._scene_rect)
-                if self._on_stroke_done:
-                    self._on_stroke_done()
             else:
-                x, y = self._scene_to_brush_center(event.position())
-                if self._on_before_edit:
-                    self._on_before_edit()
                 self._annotation_layer.single_stamp(
                     x, y, self._brush_size, self._brush_shape, self._is_erase
                 )
-                if self._on_stroke_done:
-                    self._on_stroke_done()
-                r = self._brush_size // 2 + 1
-                self._annotation_item.update(QRectF(max(0, x - r), max(0, y - r), 2 * r + 2, 2 * r + 2))
+                r = self._brush_size // 2
+                dirty = (x - r, y - r, 2 * r + 1, 2 * r + 1)
+            if dirty is not None:
+                self.refresh_annotation_display(QRectF(*dirty))
+            if self._on_stroke_done:
+                self._on_stroke_done()
             self._last_pos = event.position()
         super().mousePressEvent(event)
 
@@ -592,20 +625,27 @@ class CanvasView(QGraphicsView):
                 self.verticalScrollBar().setValue(self.verticalScrollBar().value() - int(delta.y()))
                 self._last_pos = event.position()
             return
-        if event.buttons() & Qt.MouseButton.LeftButton and not self._is_fill and not self._is_otsu_fill and not self._is_region_grow_fill and not self._is_sam2_mode and self._annotation_layer is not None and self._last_pos is not None:
+        if (
+            event.buttons() & Qt.MouseButton.LeftButton
+            and not self._pointer_mode
+            and not self._is_fill
+            and not self._is_otsu_fill
+            and not self._is_region_grow_fill
+            and not self._is_sam2_mode
+            and self._annotation_layer is not None
+            and self._last_pos is not None
+        ):
             x0, y0 = self._scene_to_brush_center(self._last_pos)
             x1, y1 = self._scene_to_brush_center(event.position())
             self._annotation_layer.stroke(
                 (x0, y0), (x1, y1), self._brush_size, self._brush_shape, self._is_erase
             )
             self._last_pos = event.position()
-            r = self._brush_size // 2 + 1
-            xmin = max(0, min(x0, x1) - r)
-            ymin = max(0, min(y0, y1) - r)
-            xmax = min(self._annotation_layer.width, max(x0, x1) + r + 1)
-            ymax = min(self._annotation_layer.height, max(y0, y1) + r + 1)
-            self._annotation_item.update(QRectF(xmin, ymin, xmax - xmin, ymax - ymin))
-            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            r = self._brush_size // 2
+            self.refresh_annotation_display(QRectF(
+                min(x0, x1) - r, min(y0, y1) - r,
+                abs(x1 - x0) + 2 * r + 1, abs(y1 - y0) + 2 * r + 1,
+            ))
         self._mouse_pos = event.position()
         self._update_brush_preview()
         super().mouseMoveEvent(event)

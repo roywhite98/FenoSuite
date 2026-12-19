@@ -106,13 +106,16 @@ def _junction_node(junction_id, point):
 
 def rebuild_document(document, check_cancel=None):
     """Return a new assembly. Accepted choices and manual edits are authoritative."""
-    doc = document.clone()
+    return _assemble_document(document.clone(), previous=document, check_cancel=check_cancel)
+
+
+def _assemble_document(doc, *, previous=None, check_cancel=None):
+    """Assemble an exclusively owned document, retaining any earlier edits."""
     snapshot = doc.analysis_snapshot
     excluded = set(doc.excluded_segment_ids)
     segments = {s.id: s for s in snapshot.segments if s.id not in excluded}
     ports = {p.id: p for p in snapshot.ports}
     junctions = {j.id: j for j in snapshot.junctions}
-    decisions = {d.id: d for d in doc.junction_decisions}
     accepted = {}
     for decision in doc.junction_decisions:
         if decision.state == 'accepted':
@@ -175,8 +178,10 @@ def rebuild_document(document, check_cancel=None):
             doc.diagnostics.append(f'基部 {mark.id} 未靠近可见端点，请在根基部端点重新标记')
             continue
         distance, sid, side, node = candidates[0]
-        closest = min((math.hypot(n.x-mark.x, n.y-mark.y) for s in segments.values() for n in s.nodes), default=distance)
-        if distance > max(3.0, closest+2.0):
+        if distance > 3.0 and any(
+            distance > math.hypot(n.x-mark.x, n.y-mark.y) + 2.0
+            for s in segments.values() for n in s.nodes
+        ):
             doc.diagnostics.append(f'基部 {mark.id} 位于根中段，方向未确定；请改为端点标记')
             continue
         if len(candidates) > 1 and candidates[1][0]-distance < 1.0:
@@ -192,10 +197,11 @@ def rebuild_document(document, check_cancel=None):
         doc.diagnostics.append(f'基部 {mid} 与其他基部争用同一根段，未按处理顺序强行归属')
 
     def append(nodes, point):
-        point = copy.deepcopy(point)
         if nodes and math.hypot(nodes[-1].x-point.x, nodes[-1].y-point.y) < 1e-10:
             nodes[-1].tags = list(dict.fromkeys([*nodes[-1].tags, *point.tags]))
             return nodes[-1]
+        point = RootNode(point.id, point.x, point.y, point.diameter_px, point.diameter_source,
+                         point.tags.copy(), copy.deepcopy(point.source_anchor))
         identifiers = node_ids_by_list.setdefault(id(nodes), set())
         if point.id in identifiers:
             point.id = f'{point.id}:v{len(nodes)}'
@@ -217,7 +223,7 @@ def rebuild_document(document, check_cancel=None):
             segment = segments[sid]
             assigned.add(sid)
             root.source_segment_ids.append(sid)
-            chain = segment.nodes if side == 0 else list(reversed(segment.nodes))
+            chain = segment.nodes if side == 0 else reversed(segment.nodes)
             for node in chain:
                 append(root.nodes, node)
             if segment.closed:
@@ -289,20 +295,27 @@ def rebuild_document(document, check_cancel=None):
             trace(start, f'root_{start[0]}')
     # Restore protected geometry before simplification so its source anchor
     # cannot disappear. The common editing helper then handles parent/direction.
+    locked = []
+    if previous:
+        for old_root in previous.roots:
+            protected = [n for n in old_root.nodes if 'manual_locked' in n.tags]
+            if protected:
+                locked.append((old_root.id, set(old_root.source_segment_ids), protected))
     for root in doc.roots:
-        previous = [r for r in document.roots if r.id == root.id or set(r.source_segment_ids).intersection(root.source_segment_ids)]
-        protected = [n for r in previous for n in r.nodes if 'manual_locked' in n.tags]
-        for node in root.nodes:
-            matches = [old for old in protected if old.id == node.id or (old.source_anchor is not None and old.source_anchor == node.source_anchor)]
-            if matches:
-                old = matches[0]
-                node.x, node.y, node.diameter_px = old.x, old.y, old.diameter_px
-                node.diameter_source = old.diameter_source
-                node.tags = list(dict.fromkeys([*node.tags, *old.tags]))
+        protected = [n for rid, ids, nodes in locked
+                     if rid == root.id or not ids.isdisjoint(root.source_segment_ids) for n in nodes]
+        if protected:
+            for node in root.nodes:
+                for old in protected:
+                    if old.id == node.id or (old.source_anchor is not None and old.source_anchor == node.source_anchor):
+                        node.x, node.y, node.diameter_px = old.x, old.y, old.diameter_px
+                        node.diameter_source = old.diameter_source
+                        node.tags = list(dict.fromkeys([*node.tags, *old.tags]))
+                        break
         root.nodes = simplify_nodes(root.nodes, doc.config)
-    if document.roots:
+    if previous and previous.roots:
         from .editing import _preserve_edits
-        _preserve_edits(document, doc)
+        _preserve_edits(previous, doc)
     validate_document(doc)
     from .quality import review_primary_paths
     review_primary_paths(doc)

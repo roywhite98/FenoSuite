@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Iterable, Mapping
+
+from PIL import Image
 
 from plant_phenotype.datasets import mask_io
 from plant_phenotype.datasets.pairing import PairingRules, discover_pairs, index_masks
 from plant_phenotype.datasets.schema import BACKGROUND_ID, LabelClass, default_color
-from plant_phenotype.datasets.store import Dataset, DatasetStore, ProgressFn, now_iso
+from plant_phenotype.datasets.store import Dataset, DatasetProtectedError, DatasetStore, ProgressFn, now_iso
 
 CancelFn = Callable[[], bool]
 
@@ -221,23 +226,87 @@ def add_images(ds: Dataset, files: Iterable[Path], progress: ProgressFn | None =
     return added
 
 
+def _load_uncertainty_map(mask_dir: Path) -> dict[str, float]:
+    """读取批量预测同目录生成的 uncertainty.json（stem -> float）。"""
+    for candidate in (mask_dir / "uncertainty.json", mask_dir.parent / "uncertainty.json"):
+        if candidate.is_file():
+            try:
+                raw = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(raw, Mapping):
+                    return {str(k).lower(): float(v) for k, v in raw.items() if v is not None}
+            except Exception:
+                return {}
+    return {}
+
+
+def _find_prob_file(prob_dir: Path | None, stem: str) -> Path | None:
+    if prob_dir is None or not prob_dir.is_dir():
+        return None
+    for name in (f"{stem}_prob.png", f"{stem}.png"):
+        p = prob_dir / name
+        if p.is_file():
+            return p
+    return None
+
+
+@contextmanager
+def _aligned_predictions(image_path: Path, mask: Path, prob: Path | None):
+    """Undo legacy OpenCV EXIF transforms only when the swapped axes prove a mismatch."""
+    size = mask_io.read_image_size(image_path)
+    mask_size = mask_io.read_image_size(mask)
+    prob_size = mask_io.read_image_size(prob) if prob else size
+    if mask_size == prob_size == size:
+        yield mask, prob
+        return
+    with Image.open(image_path) as image:
+        orientation = image.getexif().get(274)
+    # Invert the display transform. Mirrored diagonals are self-inverse.
+    ops = getattr(Image, "Transpose", Image)
+    inverse = {5: ops.TRANSPOSE, 6: ops.ROTATE_90, 7: ops.TRANSVERSE, 8: ops.ROTATE_270}.get(orientation)
+    for actual, label in ((mask_size, "预测掩码"), (prob_size, "概率图")):
+        if actual != size and (actual != size[::-1] or inverse is None):
+            raise ValueError(f"{label}与原图尺寸不一致：{actual[0]}×{actual[1]} / {size[0]}×{size[1]}")
+    # Keep the cache intact and validate both files before replacing any dataset annotation.
+    with TemporaryDirectory(prefix="prediction-") as temp:
+        def restore(path, name):
+            target = Path(temp) / name
+            with Image.open(path) as src:
+                src.transpose(inverse).save(target, compress_level=1)
+            return target
+
+        yield (restore(mask, "mask.png") if mask_size != size else mask,
+               restore(prob, "prob.png") if prob_size != size else prob)
+
+
 def pair_masks_from_dir(ds: Dataset, mask_dir: str | Path, mask_suffix: str = "_mask", recursive: bool = True,
                         mapping: Mapping[str, int] | None = None, overwrite: bool = False,
                         only_preview: bool = False, progress: ProgressFn | None = None,
                         cancel: CancelFn | None = None, status: str = "annotated",
-                        protect_annotated: bool = False, history_kind: str = "pair_masks") -> dict[str, Any]:
+                        protect_annotated: bool = False, history_kind: str = "pair_masks",
+                        prediction_index: Mapping[str, Path] | None = None,
+                        prob_dir: str | Path | None = None,
+                        uncertainty_map: Mapping[str, float] | None = None) -> dict[str, Any]:
     """按规则把外部掩码目录批量配对到已有样本（按样本图像名或来源文件名匹配）。
 
     overwrite 允许覆盖已有掩码；protect_annotated 时人工标注（状态为已标注）的样本始终跳过。
     """
+    mask_dir_p = Path(mask_dir)
+    resolved_prob_dir = Path(prob_dir) if prob_dir is not None else (
+        mask_dir_p.parent / "probs" if (mask_dir_p.parent / "probs").is_dir() else None
+    )
+    unc_map = (
+        {str(k).lower(): float(v) for k, v in uncertainty_map.items() if v is not None}
+        if uncertainty_map is not None
+        else (_load_uncertainty_map(mask_dir_p) if status == "predicted" else {})
+    )
     conflicts: list[str] = []
-    index = index_masks(Path(mask_dir), mask_suffix, recursive, conflicts)
+    index = prediction_index if prediction_index is not None else index_masks(mask_dir_p, mask_suffix, recursive, conflicts)
     matches: list[tuple[str, Path]] = []
     skipped = 0
     unmatched = 0
     for s in ds.samples:
         keys = [s.stem.lower()]
-        if s.source:
+        if s.source and prediction_index is None:
             keys.append(Path(s.source).stem.lower())
         m = next((index[k] for k in keys if k in index), None)
         if m is None:
@@ -251,7 +320,7 @@ def pair_masks_from_dir(ds: Dataset, mask_dir: str | Path, mask_suffix: str = "_
     report: dict[str, Any] = {
         "mask_dir": str(mask_dir), "matched": len(matches), "conflicts": conflicts,
         "skipped_annotated": skipped, "unmatched_samples": unmatched,
-        "failed": [], "written": 0,
+        "failed": [], "written": 0, "overwritten": 0, "overwritten_annotated": 0,
     }
     if only_preview:
         report["preview"] = [{"sample": sid, "mask": str(p)} for sid, p in matches[:500]]
@@ -261,8 +330,24 @@ def pair_masks_from_dir(ds: Dataset, mask_dir: str | Path, mask_suffix: str = "_
         if progress:
             progress(i, len(matches), path.name)
         sample = ds.sample(sid)
+        had_mask = bool(sample.mask and ds.abs(sample.mask).is_file())
+        was_annotated = sample.status == "annotated"
+        prob_file = None
+        unc = None
+        if status == "predicted":
+            stem_key = sample.stem.lower()
+            src_stem = Path(sample.source).stem.lower() if sample.source else None
+            unc = unc_map.get(stem_key, unc_map.get(src_stem) if src_stem else None)
+            prob_file = _find_prob_file(resolved_prob_dir, sample.stem)
+            if prob_file is None and sample.source:
+                prob_file = _find_prob_file(resolved_prob_dir, Path(sample.source).stem)
         try:
-            unknown = ds.assign_mask_file(sample, path, mapping, status=status)
+            files = (_aligned_predictions(ds.abs(sample.image), path, prob_file)
+                     if prediction_index is not None else nullcontext((path, prob_file)))
+            with files as (mask_src, prob_src):
+                unknown = ds.assign_mask_file(sample, mask_src, mapping, status=status)
+                if not unknown and (unc is not None or prob_src is not None):
+                    ds.set_prediction_metadata(sample, uncertainty=unc, prob_src=prob_src)
         except Exception as e:
             report["failed"].append({"file": str(path), "error": str(e)})
             continue
@@ -270,26 +355,72 @@ def pair_masks_from_dir(ds: Dataset, mask_dir: str | Path, mask_suffix: str = "_
             report["failed"].append({"file": str(path), "error": f"存在未映射的像素值: {sorted(unknown)}"})
             continue
         report["written"] += 1
+        if had_mask:
+            report["overwritten"] += 1
+            if was_annotated:
+                report["overwritten_annotated"] += 1
     ds.add_history(history_kind, f"{mask_dir}；写入 {report['written']}，失败 {len(report['failed'])}")
     ds.save()
     report["report_path"] = str(ds.write_report("pair" if history_kind == "pair_masks" else history_kind, report))
     return report
 
 
-def _prediction_mapping(ds: Dataset) -> dict[str, int]:
+def _prediction_files(mask_dir: str | Path, suffix: str, images: Iterable[str | Path],
+                      cancel: CancelFn | None) -> tuple[dict[str, Path], list[LabelClass]]:
+    """Read only the selected batch, even when an output folder was reused."""
+    files = index_masks(Path(mask_dir), suffix, recursive=True)
+    selected = {}
+    classes = None
+    for image in images:
+        _check_cancel(cancel)
+        stem = Path(image).stem.lower()
+        if stem not in files:
+            continue
+        if stem in selected:
+            raise DatasetProtectedError(f"预测图像主名重复: {stem}")
+        expected = Path(mask_dir) / f"{Path(image).stem}{suffix}.png"
+        path = expected if expected.is_file() else files[stem]
+        labels = mask_io.read_mask_classes(path)
+        if classes is not None and classes != labels:
+            raise DatasetProtectedError("预测掩码的类别表不一致，请检查输出目录。")
+        classes = labels
+        selected[stem] = path
+    return selected, classes or []
+
+
+def _prediction_mapping(ds: Dataset, classes: list[LabelClass]) -> dict[str, int]:
+    if ds.meta.task_type != "semantic":
+        raise DatasetProtectedError("实例数据集不能写入语义掩码。")
+    if classes:
+        expected = {c.id: c.name for c in ds.meta.foreground_classes}
+        actual = {c.id: c.name for c in classes}
+        if actual != expected or len(actual) != len(classes):
+            raise DatasetProtectedError("预测与数据集的类别编号或名称不一致，请另存为新数据集。")
+        return {"0": 0, **{str(i): i for i in actual}}
+    if not ds.is_binary_semantic:
+        raise DatasetProtectedError("二值预测无法写回多类别数据集，请另存为新数据集。")
     fg = ds.binary_foreground_class()
     return {"0": BACKGROUND_ID, "1": fg.id, "255": fg.id}
 
 
 def write_back_predictions(ds: Dataset, mask_dir: str | Path, mask_suffix: str = "_mask",
                            info: str = "", progress: ProgressFn | None = None,
-                           cancel: CancelFn | None = None) -> dict[str, Any]:
-    """把二值分割结果写回数据集：只填充未标注/预测样本（状态=预测），人工标注不覆盖。"""
-    mapping = _prediction_mapping(ds)  # 非二值语义数据集在此抛 DatasetProtectedError
+                           cancel: CancelFn | None = None,
+                           images: Iterable[str | Path] | None = None,
+                           *, protect_annotated: bool = False,
+                           prob_dir: str | Path | None = None,
+                           uncertainty_map: Mapping[str, float] | None = None) -> dict[str, Any]:
+    """将本批次预测写回原掩码路径。protect_annotated=False 时允许覆盖人工标注（用于迭代修正粗糙标注）。"""
+    if images is None:
+        images = [s.image for s in ds.samples]
+    files, classes = _prediction_files(mask_dir, mask_suffix, images, cancel)
+    mapping = _prediction_mapping(ds, classes)
     report = pair_masks_from_dir(
         ds, mask_dir, mask_suffix, recursive=True, mapping=mapping, overwrite=True,
-        progress=progress, cancel=cancel, status="predicted", protect_annotated=True,
-        history_kind="predict",
+        protect_annotated=protect_annotated,
+        progress=progress, cancel=cancel, status="predicted",
+        history_kind="predict", prediction_index=files,
+        prob_dir=prob_dir, uncertainty_map=uncertainty_map,
     )
     if info:
         report["info"] = info
@@ -299,8 +430,10 @@ def write_back_predictions(ds: Dataset, mask_dir: str | Path, mask_suffix: str =
 def predictions_to_dataset(store: DatasetStore, images: Iterable[Path], mask_dir: str | Path, name: str,
                            mask_suffix: str = "_mask", provenance: dict[str, Any] | None = None,
                            progress: ProgressFn | None = None, cancel: CancelFn | None = None,
-                           splits: Mapping[str, str | None] | None = None) -> tuple[Dataset, dict[str, Any]]:
-    """用原图与二值分割结果新建数据集（背景/根，状态=预测），便于复核后再用于训练。
+                           splits: Mapping[str, str | None] | None = None,
+                           *, prob_dir: str | Path | None = None,
+                           uncertainty_map: Mapping[str, float] | None = None) -> tuple[Dataset, dict[str, Any]]:
+    """用原图与分割结果新建语义数据集，沿用预测类别，状态为预测。
 
     splits 为原图路径 → 划分，用于沿用源数据集的 train/val/test。
     """
@@ -308,7 +441,8 @@ def predictions_to_dataset(store: DatasetStore, images: Iterable[Path], mask_dir
     prov = {"kind": "predict", "time": now_iso()}
     prov.update(provenance or {})
     _check_cancel(cancel)
-    ds = store.create(name, task_type="semantic", provenance=prov)
+    files, classes = _prediction_files(mask_dir, mask_suffix, images, cancel)
+    ds = store.create(name, task_type="semantic", classes=classes or None, provenance=prov)
     n = len(images)
 
     def step(offset: int):
@@ -318,7 +452,9 @@ def predictions_to_dataset(store: DatasetStore, images: Iterable[Path], mask_dir
 
     add_images(ds, images, progress=step(0), cancel=cancel, splits=splits)
     report = pair_masks_from_dir(
-        ds, mask_dir, mask_suffix, recursive=True, mapping=_prediction_mapping(ds), overwrite=True,
+        ds, mask_dir, mask_suffix, recursive=True, mapping=_prediction_mapping(ds, classes), overwrite=True,
+        prediction_index=files,
         progress=step(n), cancel=cancel, status="predicted", history_kind="predict",
+        prob_dir=prob_dir, uncertainty_map=uncertainty_map,
     )
     return ds, report

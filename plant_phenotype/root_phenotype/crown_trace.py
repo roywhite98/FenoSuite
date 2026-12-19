@@ -334,7 +334,7 @@ def trace_crown_roots(
     return CrownTracing(detection, tuple(paths))
 
 
-_PALETTE = (
+CROWN_COLORS = (
     (52, 218, 255),
     (255, 191, 50),
     (255, 121, 186),
@@ -363,7 +363,7 @@ def draw_crown_paths(
     for line in lines:
         cv2.polylines(result, [line], False, outline, width + 2 * max(1, width // 3), cv2.LINE_AA)
     for i, line in enumerate(lines):
-        color = _PALETTE[i % len(_PALETTE)]
+        color = CROWN_COLORS[i % len(CROWN_COLORS)]
         cv2.polylines(result, [line], False, color, width, cv2.LINE_AA)
         cv2.circle(result, tuple(line[-1]), width * 2, outline, -1, cv2.LINE_AA)
         cv2.circle(result, tuple(line[-1]), max(1, round(width * 1.5)), color, -1, cv2.LINE_AA)

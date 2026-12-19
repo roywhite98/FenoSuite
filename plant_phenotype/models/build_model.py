@@ -89,10 +89,11 @@ def build_model_from_config(
             if initialize_encoder else False
         )
         modular_cfg = cfg
-    return build_model(
+    encoder_file = cfg.get('encoder_file') if initialize_encoder else None
+    model = build_model(
         name=name,
         encoder_name=cfg.get("encoder_name", "resnet34"),
-        encoder_weights=cfg.get("encoder_weights", "imagenet") if initialize_encoder else None,
+        encoder_weights=cfg.get("encoder_weights", "imagenet") if initialize_encoder and not encoder_file else None,
         in_channels=cfg.get("in_channels", 3),
         classes=cfg.get("classes", 1),
         window_size=cfg.get("window_size", 8),
@@ -100,6 +101,10 @@ def build_model_from_config(
         checkpoint=checkpoint,
         freeze_stages=cfg.get("freeze_encoder_stages") or None,
     )
+    if encoder_file:
+        from safetensors.torch import load_file
+        model.encoder.load_state_dict(load_file(encoder_file, device="cpu"))
+    return model
 
 
 def build_model(
@@ -167,6 +172,7 @@ def build_model(
         model = MobileSAMSeg(
             checkpoint=checkpoint,
             encoder_size=int(cfg.get("encoder_size", 1024)),
+            num_classes=classes,
         )
         return _maybe_freeze(model, freeze_stages)
 

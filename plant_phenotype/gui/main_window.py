@@ -18,18 +18,23 @@ from PyQt6.QtWidgets import (
 from plant_phenotype.gui.i18n import LANGUAGES, SETTING, language, set_language, tr, translate_ui
 from plant_phenotype.gui.theme import window_title
 from plant_phenotype.app.plugin_api import PlatformApp
+from plant_phenotype.datasets.paths import workspace_root
 from plant_phenotype.app.plugin_loader import load_builtin_plugins
 from plant_phenotype.app.task_models import TaskState
 from plant_phenotype.app.task_runner import QtTaskRunner
 
 ROOT = Path(__file__).resolve().parents[1]
+_HIDDEN_WORKSPACES = frozenset({
+    "builtin.root_phenotype.workspace",
+    "builtin.root_phenotype_beta.workspace",
+})
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         set_language(QSettings().value(SETTING, "en"), remember=False)
-        self.setWindowIcon(QIcon(str(ROOT / "resources" / "icons" / "app.ico")))
+        QApplication.setWindowIcon(QIcon(str(ROOT / "resources" / "icons" / "app.ico")))
         screen = QApplication.primaryScreen()
         if screen is not None:
             ag = screen.availableGeometry()
@@ -40,7 +45,8 @@ class MainWindow(QMainWindow):
             self.resize(1280, 750)
         self.setMinimumSize(800, 500)
 
-        self._platform_app = PlatformApp()
+        self._platform_app = PlatformApp(statistics_path=workspace_root() / "statistics" / "tables.sqlite3")
+        self.destroyed.connect(self._platform_app.statistics.close)
         self._task_runner = QtTaskRunner(self._platform_app.tools, self._platform_app.context, self)
         self._platform_app.set_task_runner(self._task_runner)
         load_builtin_plugins(self._platform_app)
@@ -60,7 +66,9 @@ class MainWindow(QMainWindow):
             self._language.addItem(title, code)
         self._language.setCurrentIndex(self._language.findData(language()))
         self._tabs.setCornerWidget(self._language, Qt.Corner.TopRightCorner)
-        self._tab_by_id = self._platform_app.tabs.populate_workspace(self._tabs, self._platform_app, self)
+        self._tab_by_id = self._platform_app.tabs.populate_workspace(
+            self._tabs, self._platform_app, self, hidden=_HIDDEN_WORKSPACES
+        )
         layout.addWidget(self._tabs)
         self._language.currentIndexChanged.connect(self._change_language)
         self._active_tasks: dict[str, tuple[QWidget, TaskState]] = {}
@@ -126,13 +134,28 @@ class MainWindow(QMainWindow):
     def tab_segmentation(self) -> QWidget | None:
         return self._tab_by_id.get("builtin.segmentation.workspace")
 
+    def tab_roi(self) -> QWidget:
+        return self._tab_by_id["builtin.roi.workspace"]
+
     def tab_root_phenotype(self) -> QWidget | None:
         return self._tab_by_id.get("builtin.root_phenotype.workspace")
 
     def tab_root_phenotype_beta(self) -> QWidget | None:
         return self._tab_by_id.get("builtin.root_phenotype_beta.workspace")
 
+    def tab_dicot_roots(self):
+        return self._tab_by_id.get("builtin.dicot_roots.workspace")
+
+    def tab_crown_roots(self) -> QWidget | None:
+        return self._tab_by_id.get("builtin.crown_roots.workspace")
+
+    def tab_statistics(self) -> QWidget:
+        return self._tab_by_id["builtin.statistics.workspace"]
+
     def closeEvent(self, event) -> None:
+        training = self.tab_training()
+        if training is not None:
+            training.detach_remote()
         if self._task_runner is not None:
             self._task_runner.wait_all()
         for i in range(self._tabs.count()):

@@ -9,7 +9,10 @@ from typing import Any
 KEY_LAST_MASK_PATH = "root_phenotype.last_mask_path"
 KEY_PIPELINE_RESULT = "root_phenotype.pipeline_result"
 KEY_VECTOR_DOCUMENT = "root_phenotype.vector_document"
+KEY_DICOT_DOCUMENT = "dicot_roots.vector_document"
+KEY_CROWN_DOCUMENT = "crown_roots.vector_document"
 KEY_LAST_MASK_DIR = "segmentation.last_mask_dir"
+KEY_LAST_DETECTOR_PATH = "training.last_detector_path"
 KEY_LAST_CHECKPOINT_PATH = "training.last_checkpoint_path"
 
 

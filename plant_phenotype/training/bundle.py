@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 TRAIN_ENTRY_MODULES = (
     "plant_phenotype.training.train",
+    "plant_phenotype.training.auto.run",
     "plant_phenotype.training.visualize",
 )
 
@@ -65,7 +66,9 @@ def collect_module_files(entry_modules: Iterable[str] = TRAIN_ENTRY_MODULES) -> 
         parts = module.split(".")
         stack.extend(".".join(parts[:i]) for i in range(1, len(parts)))
         stack.extend(_imported_modules(module, path))
-    return sorted(set(seen.values()))
+    # Windows may resolve an imported class (Sam) to a module (sam.py).
+    # Preserve the actual spelling in ZIP entries for case-sensitive Linux hosts.
+    return sorted({path.resolve() for path in seen.values()})
 
 
 def build_bundle_zip(
@@ -75,6 +78,10 @@ def build_bundle_zip(
     """把最小代码包写入 zip，包内保持 `plant_phenotype/...` 相对结构。"""
     dest = Path(dest)
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+        from .auto.planner import CONFIGS, MODELS
+        for model in MODELS:
+            f = CONFIGS / (model + ".yaml")
+            z.write(f, f.relative_to(REPO_ROOT).as_posix())
         for f in collect_module_files(entry_modules):
             z.write(f, f.relative_to(REPO_ROOT).as_posix())
     return dest

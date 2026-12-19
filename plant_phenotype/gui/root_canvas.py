@@ -2,6 +2,8 @@
 """根系画布：预览/叠加图、点选根像素、描绘主根轨迹；滚轮缩放、中键拖拽。"""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from PyQt6.QtWidgets import QLabel, QSizePolicy
 from PyQt6.QtCore import Qt, pyqtSignal, QPoint, QPointF, QTimer
@@ -21,6 +23,7 @@ class RootCanvas(QLabel):
     strokeConfirm = pyqtSignal(object)  # List[Tuple[int,int]] 图像坐标
     strokeConfirmInvalid = pyqtSignal()
     strokeSegmentsChanged = pyqtSignal(int)  # 已完成段数（Shift 多段时）
+    measureLineFinished = pyqtSignal(float, float, float, float, float)  # x0, y0, x1, y1, dist_px
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -41,6 +44,10 @@ class RootCanvas(QLabel):
         self._stroke_points: list = []
         self._stroke_last_add = None
         self._stroke_segments: list = []  # 多段描绘，每段为 list[(row,col)]
+        self._measure_mode = False
+        self._measure_dragging = False
+        self._measure_line: tuple[float, float, float, float] | None = None  # (x0, y0, x1, y1)
+        self._measure_mm_per_px: float | None = None
         self._display_options = {
             "show_skeleton": True,
             "show_junctions": True,
@@ -87,12 +94,44 @@ class RootCanvas(QLabel):
     def set_stroke_mode(self, on: bool) -> None:
         """开启时左键拖拽描绘主根；默认松手即提交；按住 Shift 松手可累积多段，Ctrl+F 确认。"""
         self._stroke_mode = on
+        if on:
+            self._measure_mode = False
+            self._measure_dragging = False
         self._stroke_points = []
         self._stroke_last_add = None
         self._stroke_segments = []
         if not on:
             self._stroke_edge_timer.stop()
         self.update()
+
+    def set_measure_mode(self, on: bool) -> None:
+        """开启时左键拖拽在画布上画直线测距。"""
+        self._measure_mode = bool(on)
+        self._measure_dragging = False
+        if on:
+            self._stroke_mode = False
+            self._stroke_edge_timer.stop()
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.unsetCursor()
+        self.update()
+
+    def set_measure_scale(self, mm_per_pixel: float | None) -> None:
+        self._measure_mm_per_px = mm_per_pixel if (mm_per_pixel is not None and mm_per_pixel > 0) else None
+        if self._measure_line is not None:
+            self.update()
+
+    def clear_measure_line(self) -> None:
+        self._measure_line = None
+        self._measure_dragging = False
+        self.update()
+
+    def measure_line_px(self) -> float | None:
+        if self._measure_line is None:
+            return None
+        x0, y0, x1, y1 = self._measure_line
+        dist = math.hypot(x1 - x0, y1 - y0)
+        return dist if dist > 0 else None
 
     def _flatten_strokes_for_confirm(self) -> list:
         """将已完成段与当前未释放段（若有）合并为一条点列，供主根校正。"""
@@ -393,6 +432,33 @@ class RootCanvas(QLabel):
                 painter.drawText(tx + 1, ty + 1, label)
                 painter.setPen(QPen(QColor(255, 255, 255), 1))
                 painter.drawText(tx, ty, label)
+        if self._measure_line is not None:
+            x0, y0, x1, y1 = self._measure_line
+            p0 = self._image_to_widget(x0, y0)
+            p1 = self._image_to_widget(x1, y1)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(QColor(0, 0, 0, 190), 4))
+            painter.drawLine(p0, p1)
+            painter.setPen(QPen(QColor(0, 229, 255), 2))
+            painter.drawLine(p0, p1)
+            for pt in (p0, p1):
+                painter.setPen(QPen(QColor(0, 0, 0), 2))
+                painter.setBrush(QColor(0, 229, 255))
+                painter.drawEllipse(pt, 4, 4)
+            dist_px = math.hypot(x1 - x0, y1 - y0)
+            if self._measure_mm_per_px:
+                label = f"{dist_px:.1f} px ({dist_px * self._measure_mm_per_px:.2f} mm)"
+            else:
+                label = f"{dist_px:.1f} px"
+            mid = QPointF((p0.x() + p1.x()) / 2.0 + 6.0, (p0.y() + p1.y()) / 2.0 - 6.0)
+            font = QFont()
+            font.setPointSize(9)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QPen(QColor(0, 0, 0), 3))
+            painter.drawText(int(mid.x()) + 1, int(mid.y()) + 1, label)
+            painter.setPen(QPen(QColor(0, 229, 255), 1))
+            painter.drawText(int(mid.x()), int(mid.y()), label)
         painter.end()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -421,6 +487,20 @@ class RootCanvas(QLabel):
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.MiddleButton:
             self._middle_drag_start = event.position().toPoint()
+        elif event.button() == Qt.MouseButton.LeftButton and self._measure_mode:
+            if self._image_size[0] > 0 and self._image_size[1] > 0:
+                ix, iy = self._widget_to_image(event.position().toPoint())
+                x = float(np.clip(ix, 0, self._image_size[0] - 1))
+                y = float(np.clip(iy, 0, self._image_size[1] - 1))
+                self._measure_line = (x, y, x, y)
+                self._measure_dragging = True
+                self.update()
+            event.accept()
+            return
+        elif event.button() == Qt.MouseButton.RightButton and self._measure_mode:
+            self.clear_measure_line()
+            event.accept()
+            return
         elif event.button() == Qt.MouseButton.LeftButton and self._stroke_mode:
             self._stroke_points = []
             self._stroke_edge_timer.stop()
@@ -442,6 +522,16 @@ class RootCanvas(QLabel):
             self._middle_drag_start = pos
             self.update()
             return
+        if self._measure_mode and self._measure_dragging and self._measure_line is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            if self._image_size[0] > 0 and self._image_size[1] > 0:
+                ix, iy = self._widget_to_image(pos)
+                x1 = float(np.clip(ix, 0, self._image_size[0] - 1))
+                y1 = float(np.clip(iy, 0, self._image_size[1] - 1))
+                x0, y0, _, _ = self._measure_line
+                self._measure_line = (x0, y0, x1, y1)
+                self.update()
+            event.accept()
+            return
         if self._stroke_mode and self._stroke_points and (event.buttons() & Qt.MouseButton.LeftButton):
             if self._cursor_in_stroke_edge_zone(pos):
                 self._pan_for_stroke_near_edge(pos)
@@ -459,6 +549,20 @@ class RootCanvas(QLabel):
         if event.button() == Qt.MouseButton.MiddleButton:
             self._middle_drag_start = None
         elif event.button() == Qt.MouseButton.LeftButton:
+            if self._measure_mode and self._measure_dragging:
+                self._measure_dragging = False
+                if self._measure_line is not None and self._image_size[0] > 0 and self._image_size[1] > 0:
+                    ix, iy = self._widget_to_image(event.position().toPoint())
+                    x1 = float(np.clip(ix, 0, self._image_size[0] - 1))
+                    y1 = float(np.clip(iy, 0, self._image_size[1] - 1))
+                    x0, y0, _, _ = self._measure_line
+                    self._measure_line = (x0, y0, x1, y1)
+                    dist = math.hypot(x1 - x0, y1 - y0)
+                    self.update()
+                    if dist > 0:
+                        self.measureLineFinished.emit(x0, y0, x1, y1, dist)
+                event.accept()
+                return
             if self._stroke_mode:
                 self._stroke_edge_timer.stop()
                 shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
@@ -499,6 +603,10 @@ class RootCanvas(QLabel):
                 self.undo_last_stroke_segment()
                 event.accept()
                 return
+        if self._measure_mode and event.key() == Qt.Key.Key_Escape:
+            self.clear_measure_line()
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Left:
             self.prevImageRequested.emit()
             event.accept()

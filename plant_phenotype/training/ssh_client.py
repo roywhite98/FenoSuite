@@ -26,6 +26,8 @@ DEFAULT_REMOTE_PYTHON = "python"
 # import 名 -> pip 包名；torch 需与服务器 CUDA 匹配，不自动安装
 REQUIRED_PACKAGES = {
     "numpy": "numpy",
+    "skimage": "scikit-image",
+    "torchvision": "torchvision",
     "cv2": "opencv-python-headless",
     "PIL": "Pillow",
     "yaml": "PyYAML",
@@ -374,6 +376,99 @@ def _kill_remote(client, job_dir: str, python: str) -> None:
         raise RuntimeError(f"无法确认远端训练已停止，请检查任务目录: {job_dir}\n{exc}") from exc
 
 
+class DetachedJob(Exception):
+    """Stop following a job without signaling its remote process."""
+
+
+def launch_remote_job(client, job_dir, train_cmd):
+    q = shlex.quote
+    # Record the actual session leader inside setsid, even when setsid forks.
+    inner = (f"echo $$ > ../pid || exit 1; export PYTHONIOENCODING=utf-8; "
+             f"{train_cmd} >> ../train.log 2>&1; echo $? > ../exit.tmp; mv ../exit.tmp ../exit_code")
+    launch = (
+        f"cd {q(posixpath.join(job_dir, 'code'))} || exit 1; "
+        "rm -f ../exit_code ../output/stop; "
+        f"nohup setsid sh -c {q(inner)} > /dev/null 2>&1 < /dev/null &"
+    )
+    code, out = _run(client, launch, timeout=30)
+    if code != 0:
+        raise RuntimeError(f"远端启动训练失败: {out.strip()}")
+
+
+def tail_job(client, sftp, job_dir, py, line_callback, check_cancel, poll_interval=2., *, graceful=False):
+    import paramiko
+    q = shlex.quote
+    log = line_callback or (lambda _: None)
+
+    tail = _LogTail(sftp, posixpath.join(job_dir, "train.log"), line_callback)
+    exit_file = posixpath.join(job_dir, "exit_code")
+    finished = False
+    try:
+        log("远端训练已启动（断开连接不会中断训练）")
+        polls = 0
+        while True:
+            check_cancel()
+            tail.poll()
+            if _remote_exists(sftp, exit_file):
+                tail.poll(final=True)
+                finished = True
+                break
+            polls += 1
+            if polls % 15 == 0:
+                alive, _ = _run(client, f"kill -0 $(cat {q(posixpath.join(job_dir, 'pid'))})", timeout=30)
+                if alive != 0 and not _remote_exists(sftp, exit_file):
+                    tail.poll(final=True)
+                    finished = True
+                    raise RuntimeError(f"远端训练进程意外退出，日志: {job_dir}/train.log")
+            slept = 0.0
+            while slept < poll_interval:
+                check_cancel()
+                time.sleep(0.2)
+                slept += 0.2
+    except DetachedJob:
+        raise
+    except (OSError, EOFError, paramiko.SSHException) as e:
+        raise RuntimeError(f"SSH 连接中断（{e}），远端训练仍在后台运行，产物目录: {job_dir}/output") from e
+    except BaseException as exc:
+        if graceful and str(exc) != "cancelled":
+            raise
+        if not finished:
+            if graceful:
+                with sftp.open(posixpath.join(job_dir, "output/stop"), "w") as stop:
+                    stop.write("stop")
+                for _ in range(50):
+                    if _remote_exists(sftp, exit_file):
+                        break
+                    time.sleep(0.2)
+            if not graceful or not _remote_exists(sftp, exit_file):
+                _kill_remote(client, job_dir, py)
+            log(f"远端训练已停止，已有产物保留在: {job_dir}/output")
+        raise
+
+    with sftp.open(exit_file, "r") as f:
+        exit_code = f.read().decode("utf-8", errors="replace").strip()
+    if exit_code != "0":
+        last = "\n".join(tail.recent[-5:])
+        raise RuntimeError(f"远端训练失败（退出码 {exit_code}），日志: {job_dir}/train.log\n{last}")
+
+
+def fetch_files(sftp, remote_dir, local_dir, files, check_cancel=lambda: None):
+    for name in files:
+        check_cancel()
+        path = (Path(local_dir) / name).resolve()
+        if not path.is_relative_to(Path(local_dir).resolve()):
+            raise ValueError(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".part")
+        sftp.get(posixpath.join(remote_dir, name), str(tmp))
+        tmp.replace(path)
+
+
+def attach_job(client, sftp, job_dir, python, log, check_cancel):
+    """Replay train.log from offset zero, then follow the detached process."""
+    tail_job(client, sftp, job_dir, python, log, check_cancel, graceful=True)
+
+
 def run_ssh_training(
     target: SSHTarget,
     config_path: str | Path,
@@ -381,6 +476,7 @@ def run_ssh_training(
     save_dir: str | Path,
     *,
     resume_from: Optional[str | Path] = None,
+    finetune: bool = False,
     use_cpu: bool = False,
     auto_install: bool = False,
     poll_interval: float = 2.0,
@@ -427,6 +523,8 @@ def run_ssh_training(
         if resume_from:
             _upload(sftp, Path(resume_from), posixpath.join(job_dir, "resume.pth"), "继续训练权重", log, check_cancel)
             args += ["--resume-from", "../resume.pth"]
+        if finetune:
+            args.append("--finetune")
         if use_cpu:
             args.append("--cpu")
 
@@ -442,67 +540,16 @@ def run_ssh_training(
         check_cancel()
 
         train_cmd = f"{py} -u -m plant_phenotype.training.train {' '.join(map(q, args))}"
-        # Record the actual session leader inside setsid, even when setsid forks.
-        inner = (f"echo $$ > ../pid || exit 1; export PYTHONIOENCODING=utf-8; "
-                 f"{train_cmd} > ../train.log 2>&1; echo $? > ../exit_code")
-        launch = (
-            f"cd {q(posixpath.join(job_dir, 'code'))} || exit 1; "
-            f"nohup setsid sh -c {q(inner)} > /dev/null 2>&1 < /dev/null &"
-        )
-        code, out = _run(client, launch, timeout=30)
-        if code != 0:
-            raise RuntimeError(f"远端启动训练失败: {out.strip()}")
-        import paramiko
-
-        tail = _LogTail(sftp, posixpath.join(job_dir, "train.log"), line_callback)
-        exit_file = posixpath.join(job_dir, "exit_code")
-        finished = False
-        try:
-            log("远端训练已启动（断开连接不会中断训练）")
-            polls = 0
-            while True:
-                check_cancel()
-                tail.poll()
-                if _remote_exists(sftp, exit_file):
-                    tail.poll(final=True)
-                    finished = True
-                    break
-                polls += 1
-                if polls % 15 == 0:
-                    alive, _ = _run(client, f"kill -0 $(cat {q(posixpath.join(job_dir, 'pid'))})", timeout=30)
-                    if alive != 0 and not _remote_exists(sftp, exit_file):
-                        tail.poll(final=True)
-                        finished = True
-                        raise RuntimeError(f"远端训练进程意外退出，日志: {job_dir}/train.log")
-                slept = 0.0
-                while slept < poll_interval:
-                    check_cancel()
-                    time.sleep(0.2)
-                    slept += 0.2
-        except (OSError, EOFError, paramiko.SSHException) as e:
-            raise RuntimeError(f"SSH 连接中断（{e}），远端训练仍在后台运行，产物目录: {job_dir}/output") from e
-        except BaseException:
-            if not finished:
-                _kill_remote(client, job_dir, py)
-                log(f"远端训练已停止，已有产物保留在: {job_dir}/output")
-            raise
-
-        with sftp.open(exit_file, "r") as f:
-            exit_code = f.read().decode("utf-8", errors="replace").strip()
+        launch_remote_job(client, job_dir, train_cmd)
+        tail_job(client, sftp, job_dir, py, line_callback, check_cancel, poll_interval)
         _run(client, f"rm -rf {q(posixpath.join(job_dir, 'data'))}", timeout=300)
-        if exit_code != "0":
-            last = "\n".join(tail.recent[-5:])
-            raise RuntimeError(f"远端训练失败（退出码 {exit_code}），日志: {job_dir}/train.log\n{last}")
-
         out_dir = posixpath.join(job_dir, "output")
         local_dir = Path(save_dir)
         local_dir.mkdir(parents=True, exist_ok=True)
         files = sorted(a.filename for a in sftp.listdir_attr(out_dir) if not stat.S_ISDIR(a.st_mode or 0))
         check_cancel()
         log(f"下载训练产物（{len(files)} 个文件）到 {local_dir}")
-        for name in files:
-            check_cancel()
-            sftp.get(posixpath.join(out_dir, name), str(local_dir / name))
+        fetch_files(sftp, out_dir, local_dir, files, check_cancel)
         sftp.close()
         return {"job_id": job_id, "remote_dir": job_dir, "save_dir": str(local_dir), "files": files}
     finally:

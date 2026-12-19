@@ -16,7 +16,7 @@ class TileDirectoryTool:
         id="annotation.tile_directory",
         name="目录切块",
         category="annotation",
-        description="对目录内原图执行切块与 meta 写入（run_preprocessing_on_dir）",
+        description="将原图和语义掩码切成同名样本，输出数据集索引和拼接信息。",
         input_schema={
             "type": "object",
             "required": ["annotated_dir", "tiles_base_dir"],
@@ -79,6 +79,7 @@ class ReassembleTilesTool:
             "required": ["tile_dir", "output_image_path"],
             "properties": {
                 "tile_dir": {"type": "string"},
+                "source": {"type": "string", "description": "多图切块数据集中要还原的原图主名"},
                 "output_image_path": {"type": "string"},
                 "output_mask_path": {"type": "string"},
                 "use_predicted_mask": {"type": "boolean", "default": False},
@@ -116,6 +117,7 @@ class ReassembleTilesTool:
             output_image_path=out_img,
             output_mask_path=out_mask_path,
             use_predicted_mask=bool(inputs.get("use_predicted_mask", False)),
+            source=inputs.get("source"),
         )
         arts = [Artifact(id="image", kind="image", path=out_img.resolve())]
         if out_mask_path is not None:

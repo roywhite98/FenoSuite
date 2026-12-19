@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import re
 
-from plant_phenotype.gui.i18n import language
+from plant_phenotype.gui.i18n import language, tr
 
 
 # Match whole messages only. Captured paths, hostnames and metrics are data.
 _MESSAGES = {
+    "本地自动训练至少需要 {} GiB 空闲显存，当前可用 {} MiB。请释放显存或改用 SSH 远程训练。":
+        "Local AutoTrain requires at least {} GiB of free VRAM. {} MiB available. Free up GPU memory or use SSH training.",
     "已连接 {}": "Connected to {}",
     "正在远端安装: {}": "Installing on the server: {}",
     "提示: 远端缺少 {}，训练曲线图将无法生成": "Missing on the server: {}. Training plots will be skipped.",
@@ -58,9 +60,17 @@ _MESSAGES = {
     "数据集中没有训练集或未划分的已标注样本（验证集、测试集样本不用于训练）":
         "No annotated training or unassigned samples. Validation and test samples are excluded.",
     "配对列表为空，没有可训练的样本": "No image and mask pairs available for training.",
+    "多类别语义分割，背景 0，前景类别 {}": "Multiclass segmentation with background 0 and foreground classes {}",
+    "请先将实例数据集转换为语义数据集再训练。": "Convert the instance dataset to semantic labels before training.",
+    "继续训练的权重与当前数据集类别不匹配，请检查类别编号与名称。":
+        "The checkpoint and dataset have different classes. Check the class IDs and names.",
     "数据目录按划分组织：训练 {}，验证 （无，将随机划出）": "Training folder: {}. Validation samples will be selected randomly.",
     "数据目录按划分组织：训练 {}，验证 {}": "Training folder: {}, validation folder: {}",
     "训练样本 {} 个，验证样本 {} 个": "Training samples: {}, validation samples: {}",
+    "切块边长 {} 像素，本次训练和验证尺寸从 {}×{} 调整为 {}×{}。":
+        "Tile size {} px. Training and validation input adjusted from {}×{} to {}×{} for this run.",
+    "数据集「{}」没有可训练的切块，请检查前景比例阈值。":
+        "No tiles available for training in “{}”. Check the foreground ratio threshold.",
     "DataLoader num_workers 已设为 0（单进程模式）": "DataLoader num_workers set to 0 (single process).",
     "训练集样本数 ({}) 小于 batch_size ({})，已自动将 batch_size 调整为 {}":
         "Fewer training samples ({}) than batch_size ({}). Reduced batch_size to {}.",
@@ -75,6 +85,9 @@ _MESSAGES = {
     "已冻结编码器阶段 {}（含 BN 运行统计，stem 仍可训练）：冻结 {}，可训练 {}":
         "Frozen encoder stages: {} (including BN statistics, stem trainable). Frozen: {}, trainable: {}",
     "从 checkpoint 继续训练: {}": "Resuming from checkpoint: {}",
+    "以微调模式加载权重: {}": "Loading weights for fine-tuning: {}",
+    "已重置轮次、优化器、学习率调度与最佳 Dice，从第 1 轮开始微调":
+        "Reset epoch, optimizer, scheduler and best Dice; starting fine-tuning from epoch 1.",
     "加载时缺少的键（将随机初始化）: {} 个": "Missing keys (randomly initialized): {}",
     "加载时多余的键（已忽略）: {} 个": "Unexpected keys (ignored): {}",
     "恢复优化器/轮次失败，仅使用模型权重: {}": "Could not restore optimizer and epoch. Using model weights only: {}",
@@ -138,7 +151,7 @@ def _translate(message: str) -> str:
         match = pattern.fullmatch(message)
         if match:
             return template.format(*match.groups())
-    return message
+    return tr(message)
 
 
 def training_log_text(text: str) -> str:

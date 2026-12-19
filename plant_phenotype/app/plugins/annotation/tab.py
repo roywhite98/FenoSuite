@@ -8,7 +8,7 @@ from typing import Any, List, Optional
 import numpy as np
 from plant_phenotype.gui.i18n import set_text, tr, translate_ui
 
-from PyQt6.QtCore import Qt, QSettings, QThread, pyqtSignal, QRectF
+from PyQt6.QtCore import Qt, QSettings, QSignalBlocker, QSize, QThread, pyqtSignal, QRectF
 from PyQt6.QtGui import (
     QImage,
     QIcon,
@@ -28,6 +28,8 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QLabel,
     QCheckBox,
+    QComboBox,
+    QInputDialog,
     QFileDialog,
     QMessageBox,
     QFrame,
@@ -46,8 +48,13 @@ from PyQt6.QtWidgets import (
     QTabWidget,
 )
 
+from plant_phenotype.annotation import class_mask
 from plant_phenotype.annotation.facade import BrushShape, get_facade
-from plant_phenotype.datasets.store import DatasetError, DatasetProtectedError
+from plant_phenotype.datasets.schema import LabelClass, default_color
+from plant_phenotype.gui.image_loading import ImageQueue
+from plant_phenotype.gui.names import NameLabel
+from .image_reader import AnnotationReader
+from plant_phenotype.datasets.store import DatasetError, DatasetProtectedError, DatasetStore
 from plant_phenotype.gui.canvas import CanvasView
 from plant_phenotype.gui.dataset_panel import DatasetSamplePanel
 from plant_phenotype.gui.utils import equalize_widths
@@ -78,46 +85,6 @@ def _brush_icon(shape: BrushShape, size: int = 24) -> QIcon:
         painter.drawRect(cx - r, cy - r, 2 * r, 2 * r)
     painter.end()
     return QIcon(pix)
-
-
-def _load_qimage(path: Path) -> tuple[QImage, np.ndarray]:
-    """加载图像（支持 TIFF/JPG/GIF 等），返回 QImage 与 numpy 数组（用于油漆桶/魔法棒）。"""
-    from PIL import Image
-    pil = Image.open(path)
-    # 统一转为 8 位 RGB，兼容 16/32 位 TIFF、调色板图、灰度、RGBA 等
-    if pil.mode in ("I", "I;16", "I;16B", "I;16L", "I;16N", "F"):
-        # 整型或浮点：线性缩放到 0–255
-        arr = np.array(pil)
-        if arr.size == 0:
-            arr = np.zeros((pil.height, pil.width), dtype=np.uint8)
-        else:
-            mx = float(np.nanmax(arr))
-            mn = float(np.nanmin(arr))
-            if mx > mn:
-                arr = (arr.astype(np.float64) - mn) / (mx - mn) * 255
-            else:
-                arr = np.zeros_like(arr, dtype=np.float64)
-            arr = np.nan_to_num(arr, nan=0.0, posinf=255, neginf=0).astype(np.uint8)
-        pil = Image.fromarray(arr).convert("RGB")
-    elif pil.mode not in ("RGB", "L"):
-        # P(调色板)、RGBA、PA、LA 等
-        if pil.mode == "RGBA":
-            bg = Image.new("RGB", pil.size, (255, 255, 255))
-            bg.paste(pil, mask=pil.split()[-1])
-            pil = bg
-        else:
-            pil = pil.convert("RGB")
-    else:
-        if pil.mode == "L":
-            pil = pil.convert("RGB")
-    arr = np.array(pil)
-    h, w = arr.shape[:2]
-    if arr.ndim == 2:
-        arr = np.stack([arr, arr, arr], axis=-1)
-    arr = np.ascontiguousarray(arr[:, :, :3].astype(np.uint8))
-    buf = arr.tobytes()
-    qimg = QImage(buf, w, h, w * 3, QImage.Format.Format_RGB888).copy()
-    return qimg, arr
 
 
 def _mask_bool_to_overlay_qimage(mask: np.ndarray, rgba: tuple[int, int, int, int] = (255, 200, 0, 120)) -> QImage:
@@ -180,7 +147,17 @@ class AnnotationTab(QWidget):
         self._task_kind: str | None = None
         self._current_image_path: Path | None = None
         self._current_sample: tuple[str, str] | None = None  # (dataset_id, sample_id)
-        self._sample_base_qimg: QImage | None = None
+        self._folder_tile: tuple[Path, str] | None = None  # (切块数据集目录, 样本编号)
+        self._local_classes = [LabelClass(1, "前景", (0, 255, 0))]
+        self._classes = self._local_classes
+        self._read_only = False
+        store = platform_app.datasets.store if platform_app else None
+        self._reader = AnnotationReader(store, IMAGE_EXTENSIONS, MASK_SUFFIX)
+        self._images = ImageQueue(self)
+        self._images.ready.connect(self._show_image)
+        self._images.failed.connect(self._image_failed)
+        self._pending = None
+        self._direction = 1
         self._output_dir: Path | None = None
         self._tiles_base_dir: Path | None = None
         self._undo_stack = _facade.new_undo_stack()
@@ -202,50 +179,45 @@ class AnnotationTab(QWidget):
         tools_side = QWidget()
         tools_side.setObjectName("toolsSideBar")
         tools_side_layout = QVBoxLayout(tools_side)
-        tools_side_layout.setContentsMargins(8, 8, 8, 8)
-        tools_side_layout.setSpacing(8)
-
-        self._brush_btn = QPushButton("笔刷")
-        self._brush_btn.setCheckable(True)
-        self._brush_btn.setChecked(True)
-        self._brush_btn.setToolTip("笔刷绘制前景")
-        tools_side_layout.addWidget(self._brush_btn)
-
-        self._erase_btn = QPushButton("橡皮")
-        self._erase_btn.setCheckable(True)
-        self._erase_btn.setToolTip("橡皮擦除")
-        tools_side_layout.addWidget(self._erase_btn)
-
-        self._fill_btn = QPushButton("油漆桶")
-        self._fill_btn.setCheckable(True)
-        self._fill_btn.setToolTip("填充连通区域")
-        tools_side_layout.addWidget(self._fill_btn)
-
-        self._otsu_fill_btn = QPushButton("大津油漆桶")
-        self._otsu_fill_btn.setCheckable(True)
-        self._otsu_fill_btn.setToolTip("按灰度阈值填充")
-        tools_side_layout.addWidget(self._otsu_fill_btn)
-
-        self._region_grow_btn = QPushButton("区域增长")
-        self._region_grow_btn.setCheckable(True)
-        self._region_grow_btn.setToolTip("填充灰度差在容差内的相邻像素")
-        tools_side_layout.addWidget(self._region_grow_btn)
-
-        self._sam2_btn = QPushButton("SAM2\n点提示")
-        self._sam2_btn.setCheckable(True)
-        self._sam2_btn.setToolTip("左键添加提示点，右键移除")
-        tools_side_layout.addWidget(self._sam2_btn)
-
-        tools_side_layout.addStretch(1)
+        tools_side_layout.setContentsMargins(6, 6, 6, 6)
+        tools_side_layout.setSpacing(6)
 
         self._tool_group = QButtonGroup(self)
         self._tool_group.setExclusive(True)
-        self._tool_group.addButton(self._brush_btn)
-        self._tool_group.addButton(self._erase_btn)
-        self._tool_group.addButton(self._fill_btn)
-        self._tool_group.addButton(self._otsu_fill_btn)
-        self._tool_group.addButton(self._region_grow_btn)
-        self._tool_group.addButton(self._sam2_btn)
+        theme = "dark" if self.palette().window().color().lightness() < 128 else "light"
+        icons = Path(__file__).resolve().parents[3] / "resources" / "icons"
+        sheet = QImage(str(icons / f"annotation-{theme}.png"))
+
+        def tool_button(name, tip, column=None, *, labeled=False):
+            button = QPushButton()
+            button.setCheckable(True)
+            button.setAccessibleName(name)
+            button.setToolTip(tip)
+            button.setIconSize(QSize(34, 40) if labeled else QSize(27, 27))
+            if column is None:
+                image = QImage(str(icons / f"pointer-{theme}.png")).copy(288, 288, 1472, 1472)
+                image = image.scaledToWidth(108, Qt.TransformationMode.SmoothTransformation)
+            else:
+                # 第二排保留图内的 Otsu、RG、SAM2 字样。
+                x = (508, 1248, 1988)[column]
+                image = sheet.copy(x - 244, 916, 488, 560) if labeled else sheet.copy(x - 220, 254, 440, 440)
+            if image.isNull():
+                button.setText(name)
+            else:
+                button.setIcon(QIcon(QPixmap.fromImage(image)))
+            self._tool_group.addButton(button)
+            tools_side_layout.addWidget(button)
+            return button
+
+        self._pointer_btn = tool_button("鼠标指针", "切换到鼠标指针，浏览图像而不修改标注")
+        self._brush_btn = tool_button("笔刷", "笔刷绘制前景", 0)
+        self._erase_btn = tool_button("橡皮", "橡皮擦除", 1)
+        self._fill_btn = tool_button("油漆桶", "填充连通区域", 2)
+        self._otsu_fill_btn = tool_button("大津油漆桶", "按灰度阈值填充", 0, labeled=True)
+        self._region_grow_btn = tool_button("区域增长", "填充灰度差在容差内的相邻像素", 1, labeled=True)
+        self._sam2_btn = tool_button("SAM2\n点提示", "左键添加提示点，右键移除", 2, labeled=True)
+        self._brush_btn.setChecked(True)
+        tools_side_layout.addStretch(1)
         self._tool_group.buttonClicked.connect(self._on_tool_changed)
 
         # ---------- 工具选项栏（随左侧工具切换）----------
@@ -286,7 +258,7 @@ class AnnotationTab(QWidget):
         brush_row.addStretch(1)
         self._tool_options_stack.addWidget(page_brush)
 
-        # 页 1：油漆桶
+        # 页 1：鼠标指针和油漆桶均无额外选项
         self._tool_options_stack.addWidget(QWidget())
 
         # 页 2：大津油漆桶
@@ -436,6 +408,7 @@ class AnnotationTab(QWidget):
         file_row = QHBoxLayout()
         file_row.setSpacing(4)
         file_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        top_outer.addLayout(file_row)
 
         open_btn = QPushButton("打开图像")
         open_btn.clicked.connect(self._open_image)
@@ -459,9 +432,22 @@ class AnnotationTab(QWidget):
         file_row.addWidget(reassemble_btn)
         equalize_widths([open_btn, save_btn, out_btn, tile_btn, reassemble_btn])
         file_row.addStretch(1)
+        file_row.addWidget(QLabel("类别:"))
+        self._class_combo = QComboBox()
+        self._class_combo.setProperty("dataItems", True)
+        self._class_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._class_combo.setMinimumWidth(95)
+        self._class_combo.setMaximumWidth(180)
+        self._class_combo.currentIndexChanged.connect(self._select_class)
+        file_row.addWidget(self._class_combo, 2)
+        self._add_class_btn = QPushButton("+")
+        self._add_class_btn.setProperty("mdShape", "square")
+        self._add_class_btn.setToolTip("新增类别")
+        self._add_class_btn.setAccessibleName("新增类别")
+        self._add_class_btn.clicked.connect(self._add_class)
+        file_row.addWidget(self._add_class_btn)
         self._tile_btn = tile_btn
         self._reassemble_btn = reassemble_btn
-        top_outer.addLayout(file_row)
 
         tool_row = QHBoxLayout()
         tool_row.setSpacing(4)
@@ -500,6 +486,7 @@ class AnnotationTab(QWidget):
         content_layout.setSpacing(0)
 
         self._canvas = CanvasView(self)
+        self._fill_class_combo()
         self._canvas.brushSizeChanged.connect(self._on_canvas_brush_size_changed)
         self._canvas.annotationVisibilityChanged.connect(self._on_annotation_visibility_changed)
         self._canvas.prevImageRequested.connect(self._go_prev_image)
@@ -512,7 +499,7 @@ class AnnotationTab(QWidget):
         def on_before_edit():
             layer = self._canvas.get_annotation_layer()
             if layer:
-                self._undo_stack.push(layer.copy())
+                self._undo_stack.push(layer)
             self._annotation_modified = True
 
         self._canvas.set_on_before_edit(on_before_edit)
@@ -528,11 +515,13 @@ class AnnotationTab(QWidget):
         content_layout.addWidget(top_bar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(self._canvas)
-        self._status_label = QLabel()
+        self._status_label = NameLabel()
         self._status_label.setProperty("mdRole", "status")
         left_layout.addWidget(self._status_label)
         splitter.addWidget(left)
@@ -543,17 +532,22 @@ class AnnotationTab(QWidget):
             file_extensions=IMAGE_EXTENSIONS,
             settings_key="annotation_last_work_directory",
         )
-        self._workdir_panel.fileSelected.connect(self._load_image_at_path)
+        self._workdir_panel.fileSelected.connect(self._request_file)
         self._side_tabs = QTabWidget()
-        self._side_tabs.setMaximumWidth(300)
         self._dataset_panel: DatasetSamplePanel | None = None
         if platform_app is not None:
             self._dataset_panel = DatasetSamplePanel(platform_app.datasets, self)
-            self._dataset_panel.sampleSelected.connect(self._on_dataset_sample_selected)
+            platform_app.datasets.on_dataset_changed(self._refresh_annotation)
+            self.destroyed.connect(lambda: platform_app.datasets.remove_listener(self._refresh_annotation))
+            platform_app.datasets.on_current_changed(self._cancel_dataset_request)
+            self.destroyed.connect(lambda: platform_app.datasets.remove_listener(self._cancel_dataset_request))
+            self._dataset_panel.sampleSelected.connect(self._request_sample)
             self._dataset_panel.displayModeChanged.connect(self._apply_dataset_display)
             self._side_tabs.addTab(self._dataset_panel, "数据集")
         self._side_tabs.addTab(self._workdir_panel, "文件夹")
         splitter.addWidget(self._side_tabs)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
         splitter.setSizes([760, 260])
         content_layout.addWidget(splitter)
 
@@ -563,8 +557,8 @@ class AnnotationTab(QWidget):
         tools_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         tools_scroll.setFrameShape(QFrame.Shape.NoFrame)
         tools_scroll.setWidget(tools_side)
-        tools_scroll.setMinimumWidth(84)
-        tools_scroll.setMaximumWidth(112)
+        tools_scroll.setMinimumWidth(60)
+        tools_scroll.setMaximumWidth(76)
 
         outer_splitter = QSplitter(Qt.Orientation.Horizontal)
         outer_splitter.setChildrenCollapsible(False)
@@ -573,13 +567,119 @@ class AnnotationTab(QWidget):
         outer_splitter.addWidget(content_widget)
         outer_splitter.setStretchFactor(0, 0)
         outer_splitter.setStretchFactor(1, 1)
-        outer_splitter.setSizes([88, 1200])
+        outer_splitter.setSizes([60, 1200])
 
         main_layout.addWidget(outer_splitter, 1)
 
         self._sync_tool_options_page()
         if platform_app is not None:
             platform_app.tasks.task_state_changed.connect(self._on_task_state_changed)
+
+    def _fill_class_combo(self, selected=None):
+        if selected is None:
+            selected = self._class_combo.currentData()
+        with QSignalBlocker(self._class_combo):
+            self._class_combo.clear()
+            for cls in self._classes:
+                swatch = QPixmap(14, 14)
+                swatch.fill(QColor(*cls.color))
+                name = tr("前景") if not self._current_sample and cls.name == "前景" else cls.name
+                self._class_combo.addItem(QIcon(swatch), f"{cls.id} · {name}", cls.id)
+            if self._classes:
+                self._class_combo.setCurrentIndex(max(0, self._class_combo.findData(selected)))
+        self._select_class()
+
+    def retranslate_data(self):
+        self._fill_class_combo()
+
+    def _select_class(self):
+        layer = self._canvas.get_annotation_layer()
+        cid = self._class_combo.currentData()
+        if layer is not None and cid in layer.class_colors:
+            layer.select_class(cid)
+            self._canvas.set_brush_color(layer.color)
+            if self._sam2_btn.isChecked() and self._sam2_preview_mask is not None:
+                self._sam2_show_overlay(self._sam2_preview_mask)
+        self._class_combo.setToolTip(self._class_combo.currentText())
+
+    def _set_classes(self, classes, index=None, selected=None):
+        layer = self._canvas.get_annotation_layer()
+        if layer is not None and classes:
+            layer.set_classes({c.id: c.color for c in classes}, index)
+            self._canvas.refresh_annotation_display()
+        self._classes = classes
+        if self._current_sample is None and self._folder_tile is None:
+            self._local_classes = classes
+        self._fill_class_combo(selected)
+        self._set_read_only(self._read_only)
+
+    def _refresh_annotation(self, dataset_id):
+        if self._pending and self._pending[1] and dataset_id in (None, self._pending[1][0]):
+            # A prediction or class change may have landed mid-decode.
+            self._request_sample(*self._pending[1])
+        if self._read_only or not (self._current_sample or self._folder_tile):
+            return
+        service = self._platform_app.datasets
+        if self._folder_tile:
+            root, _ = self._folder_tile
+            if root.parent.resolve() != service.root.resolve():
+                return
+            active_id = root.name
+        else:
+            active_id = self._current_sample[0]
+        if dataset_id not in (None, active_id) or not service.store.exists(active_id):
+            return
+        ds = service.store.snapshot(active_id)
+        sid = (self._current_sample or self._folder_tile)[1]
+        classes = ds.meta.foreground_classes
+        if classes != self._classes:
+            # A merge or removal invalidates both the open mask and its undo history.
+            if {c.id for c in self._classes} - {c.id for c in classes}:
+                self._set_read_only(True)
+                set_text(self._status_label, "类别已合并或删除，请重新打开样本。")
+                return
+            self._set_classes(classes)
+        # A write-back can change the open mask without changing the class table.
+        sample = ds.sample(sid)
+        if sample is None or sample.status != "predicted" or self._annotation_modified:
+            return
+        layer = self._canvas.get_annotation_layer()
+        index = ds.load_index_mask(sample)
+        if layer is not None and index is not None and not np.array_equal(layer.get_class_mask(), index):
+            self._set_classes(classes, index)
+            self._undo_stack.clear()
+
+    def _add_class(self):
+        if self._pending or self._read_only:
+            return
+        cid = max((c.id for c in self._classes), default=0) + 1
+        name, ok = QInputDialog.getText(self, tr("新增类别"), tr("类别 {} 名称:", cid))
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        try:
+            if cid > 65535 or any(c.name == name for c in self._classes):
+                raise DatasetError(tr("类别名重复或编号超出范围。"))
+            if self._current_sample or self._folder_tile:
+                ds, _ = self._annotation_dataset()
+                cls = ds.add_class(name)
+                ds.save()
+                self._set_classes(ds.meta.foreground_classes, selected=cls.id)
+                self._notify_annotation_saved(ds)
+            else:
+                self._set_classes([*self._classes, LabelClass(cid, name, default_color(cid))], selected=cid)
+        except (DatasetError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, tr("新增类别"), str(exc))
+
+    def _set_read_only(self, read_only):
+        self._read_only = read_only
+        if read_only or not self._classes:
+            self._pointer_btn.click()
+        for button in self._tool_group.buttons():
+            if button is not self._pointer_btn:
+                button.setEnabled(not read_only and bool(self._classes))
+        self._class_combo.setEnabled(not read_only)
+        self._add_class_btn.setEnabled(not read_only)
 
     def _sam2_reset_on_new_image(self) -> None:
         self._sam2_gen += 1
@@ -723,7 +823,10 @@ class AnnotationTab(QWidget):
         self._sam2_marker_items.append(item)
 
     def _sam2_show_overlay(self, mask_b: np.ndarray) -> None:
-        qimg = _mask_bool_to_overlay_qimage(mask_b)
+        layer = self._canvas.get_annotation_layer()
+        if layer is None:
+            return
+        qimg = _mask_bool_to_overlay_qimage(mask_b, (*layer.color, 120))
         self._canvas.set_overlay(qimg, opacity=self._sam2_overlay_opacity)
 
     def _sam2_schedule_infer(self) -> None:
@@ -753,6 +856,8 @@ class AnnotationTab(QWidget):
             return
         self._sam2_cache.put(cache_key, emb_out)
         self._sam2_preview_mask = mask_b
+        if not self._sam2_btn.isChecked():
+            return
         self._sam2_show_overlay(mask_b)
         set_text(self._status_label, "预览已更新")
 
@@ -767,7 +872,8 @@ class AnnotationTab(QWidget):
             self._sam2_worker = None
 
     def wait_workers(self) -> None:
-        """关闭窗口时等待 SAM2 推理线程结束，避免 QThread 析构告警。"""
+        """关闭时等待图像解码及推理线程退出。"""
+        self._images.wait()
         w = self._sam2_worker
         if w is not None:
             if w.isRunning():
@@ -785,6 +891,8 @@ class AnnotationTab(QWidget):
         set_text(self._status_label, "已清除提示点与预览")
 
     def _sam2_apply_preview(self) -> None:
+        if self._pending or self._read_only:
+            return
         pm = self._sam2_preview_mask
         if pm is None or not np.any(pm):
             QMessageBox.information(
@@ -796,9 +904,9 @@ class AnnotationTab(QWidget):
         layer = self._canvas.get_annotation_layer()
         if layer is None:
             return
-        self._undo_stack.push(layer.copy())
+        self._undo_stack.push(layer)
         self._annotation_modified = True
-        layer.apply_mask(pm.astype(np.uint8), is_erase=False)
+        layer.apply_mask(pm, is_erase=False)
         self._canvas.refresh_annotation_display()
         self._sam2_marks.clear()
         self._sam2_remove_all_markers()
@@ -839,183 +947,148 @@ class AnnotationTab(QWidget):
             tr("图像 (") + " ".join(f"*{e}" for e in IMAGE_EXTENSIONS) + ")",
         )
         if path:
-            self._load_image_at_path(Path(path))
+            self._request_file(Path(path))
 
-    def _on_dataset_sample_selected(self, dataset_id: str, sample_id: str) -> None:
-        if self._current_sample == (dataset_id, sample_id):
-            return
-        try:
-            ds = self._platform_app.datasets.store.load(dataset_id)
-        except Exception as e:
-            QMessageBox.warning(self, tr("数据集"), str(e))
-            return
-        sample = ds.sample(sample_id)
-        if sample is None:
-            return
-        if not self._load_image_at_path(ds.abs(sample.image), sample_ref=(dataset_id, sample_id)):
-            if self._dataset_panel is not None:
-                if self._current_sample and self._current_sample[0] == dataset_id:
-                    self._dataset_panel.select_sample(self._current_sample[1], emit=False)
-                else:
-                    self._dataset_panel.clear_selection()
+    def _request_file(self, path):
+        self._load_image_at_path(path, background=True)
 
-    def _load_image_at_path(self, path: Path, sample_ref: tuple[str, str] | None = None) -> bool:
-        if path == self._current_image_path and sample_ref == self._current_sample:
-            return True
-        if not path.is_file():
-            if sample_ref is not None:
-                QMessageBox.warning(self, tr("打开失败"), tr("原图不存在，请在「数据集」页运行数据校验:\n{}", path))
-            return False
-        if self._current_image_path is not None and not self._ask_save_before_switch():
-            return False
-        self._sam2_reset_on_new_image()
-        try:
-            qimg, arr = _load_qimage(path)
-        except Exception as e:
-            QMessageBox.warning(self, tr("打开失败"), str(e))
-            return False
-        self._current_image_path = path
-        self._current_sample = sample_ref
-        self._sample_base_qimg = qimg if sample_ref is not None else None
-        if sample_ref is None and self._dataset_panel is not None:
-            self._dataset_panel.clear_selection()
-        if path.parent.is_dir() and sample_ref is None:
-            QSettings().setValue(self._settings_key_open_dir(), str(path.parent.resolve()))
-        self._undo_stack.clear()
-        self._canvas.set_image(qimg, arr)
-        status = path.name
-        if sample_ref is not None:
-            status = self._load_dataset_mask(sample_ref, qimg.width(), qimg.height())
+    def _request_sample(self, dataset_id, sample_id):
+        if self._current_sample and self._current_sample[0] == dataset_id:
+            previous = self._current_sample[1]
+            if self._dataset_panel.relative_sample_id(1) == previous:
+                self._direction = -1
+            elif self._dataset_panel.relative_sample_id(-1) == previous:
+                self._direction = 1
+        self._on_dataset_sample_selected(dataset_id, sample_id, background=True)
+
+    def _on_dataset_sample_selected(self, dataset_id, sample_id, *, background=False):
+        ref = (dataset_id, sample_id)
+        if not self._load_image_at_path(None, ref, background=background):
+            self._restore_selection()
+
+    def _restore_selection(self):
+        panel = self._dataset_panel
+        if panel is None:
+            return
+        if self._current_sample and panel.dataset() and panel.dataset().id == self._current_sample[0]:
+            panel.select_sample(self._current_sample[1], emit=False)
         else:
-            self._load_existing_mask_if_any(path, qimg.width(), qimg.height())
+            panel.clear_selection()
+
+    def _cancel_dataset_request(self, dataset_id):
+        if self._pending and self._pending[1] and self._pending[1][0] != dataset_id:
+            self._images.cancel()
+            self._finish_request()
+
+    def _finish_request(self):
+        if self._pending:
+            self._status_label.setText(self._pending[2])
+            self._pending = None
+            self._canvas.viewport().setEnabled(True)
+
+    def _load_image_at_path(self, path, sample_ref=None, *, background=False) -> bool:
+        """Interactive opens are queued. Direct callers may request a synchronous result."""
+        self._images.cancel()
+        same = sample_ref == self._current_sample and (sample_ref is not None or path == self._current_image_path)
+        if same and not self._read_only:
+            self._finish_request()
+            return True
+        if not self._pending and self._current_image_path is not None and not self._ask_save_before_switch():
+            return False
+        args = (path, sample_ref, list(self._local_classes), self._output_dir)
+        if background:
+            # The old frame stays visible until its replacement is complete. Never
+            # allow a stroke or a save to land on the previous sample meanwhile.
+            status = self._pending[2] if self._pending else self._status_label.text()
+            self._pending = (path, sample_ref, status)
+            self._canvas.viewport().setEnabled(False)
+            set_text(self._status_label, "正在加载图像…")
+            self._images.request(self._reader.read, *args)
+            return True
+        self._finish_request()
+        try:
+            frame = self._reader.read(*args)
+        except Exception as exc:
+            self._image_failed(str(exc))
+            return False
+        self._show_image(frame)
+        return True
+
+    def _image_failed(self, error):
+        self._finish_request()
+        self._restore_selection()
+        QMessageBox.warning(self, tr("打开失败"), error)
+
+    def _show_image(self, frame):
+        interactive = self._pending is not None
+        self._finish_request()
+        self._sam2_reset_on_new_image()
+        self._current_image_path = frame.path
+        self._current_sample = frame.sample_ref
+        self._folder_tile = frame.folder_tile
+        if frame.sample_ref is None:
+            if self._dataset_panel is not None:
+                self._dataset_panel.clear_selection()
+            QSettings().setValue(self._settings_key_open_dir(), str(frame.path.parent))
+        self._undo_stack.clear()
+        rgb = frame.rgb
+        h, w = rgb.shape[:2]
+        # CanvasView retains the backing array as the original for fill and SAM.
+        qimg = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888)
+        self._canvas.set_image(qimg, rgb)
+        status = frame.name
+        if frame.size_mismatch:
+            frame.error = tr("掩码尺寸与原图不一致，未加载；请在「数据集」页校验")
+        if frame.unknown:
+            frame.classes += [LabelClass(i, tr("未定义"), (255, 0, 255)) for i in frame.unknown]
+            status += tr("　⚠ 掩码含未定义类别，请先校验数据集。")
+        if frame.instance:
+            status += "  " + tr("实例分割标注仅供预览。")
+        try:
+            self._set_classes(frame.classes, frame.index)
+        except ValueError as exc:
+            self._set_classes([])
+            frame.error = str(exc)
+        if frame.error:
+            frame.read_only = True
+            status = tr("{}　⚠ 掩码读取失败: {}", status, frame.error)
+        self._set_read_only(frame.read_only)
         self._annotation_modified = False
         self._canvas.set_brush_size(self._brush_spin.value())
         self._status_label.setText(status)
-        if sample_ref is not None:
-            self._apply_dataset_display()
+        self._apply_dataset_display()
+        self._canvas.set_annotation_visible(True)
+        if interactive:
+            self._prefetch(frame)
+
+    def _prefetch(self, frame):
+        if frame.sample_ref:
+            panel = self._dataset_panel
+            if panel.selected_sample_id() != frame.sample_ref[1]:
+                return
+            ids = (panel.relative_sample_id(d) for d in (self._direction, -self._direction))
+            targets = [(frame.sample_ref[0], sid) for sid in ids if sid]
         else:
-            self._canvas.set_annotation_visible(True)
-        return True
+            # Build the directory index in the background, including on first open.
+            targets = self._reader.nearby_files(frame.path, self._direction)
+        self._images.prefetch(self._reader.prefetch, self._reader.plan_prefetch(targets))
 
     def _apply_dataset_display(self, _mode: str | None = None) -> None:
-        """在原图与掩码之间切换底图，不改动已加载的标注。"""
-        if self._current_sample is None or self._dataset_panel is None or self._sample_base_qimg is None:
-            return
-        mode = self._dataset_panel.display_mode()
-        if mode == "image":
-            self._canvas.replace_base_image(self._sample_base_qimg)
+        if self._current_sample is not None and self._dataset_panel is not None:
+            self._canvas.set_black_background(self._dataset_panel.display_mode() == "mask")
             self._canvas.set_annotation_visible(True)
-            return
-        try:
-            ds = self._platform_app.datasets.store.load(self._current_sample[0])
-            sample = ds.sample(self._current_sample[1])
-            index = ds.load_index_mask(sample) if sample is not None else None
-        except Exception as e:
-            set_text(self._status_label, "掩码读取失败: {}", e)
-            return
-        if index is None:
-            set_text(self._status_label, "该样本没有掩码，仍显示原图")
-            self._dataset_panel.set_display_mode("image")
-            return
-        if index.shape[:2] != (self._sample_base_qimg.height(), self._sample_base_qimg.width()):
-            set_text(self._status_label, "掩码尺寸与原图不一致，仍显示原图")
-            self._dataset_panel.set_display_mode("image")
-            return
-        from plant_phenotype.datasets.mask_io import preview_mask_rgb
-        rgb = np.ascontiguousarray(preview_mask_rgb(index))
-        qimg = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.shape[1] * 3, QImage.Format.Format_RGB888).copy()
-        if self._canvas.replace_base_image(qimg):
-            self._canvas.set_annotation_visible(False)
-            set_text(self._status_label, "掩码预览")
-
-    def _load_dataset_mask(self, sample_ref: tuple[str, str], width: int, height: int) -> str:
-        """加载数据集样本的掩码（多类别/实例合并为前景仅供显示），返回状态栏文字。"""
-        ds = self._platform_app.datasets.store.load(sample_ref[0])
-        sample = ds.sample(sample_ref[1])
-        text = f"[{ds.name}] {sample.image_name}"
-        try:
-            index = ds.load_index_mask(sample)
-        except Exception as e:
-            return tr("{}　⚠ 掩码读取失败: {}", text, e)
-        if index is not None:
-            fg = index > 0
-            if fg.shape != (height, width):
-                return tr("{}　⚠ 掩码尺寸与原图不一致，未加载；请在「数据集」页校验", text)
-            layer = self._canvas.get_annotation_layer()
-            if layer is not None:
-                layer.apply_mask(fg.astype(np.uint8), is_erase=False)
-                self._canvas.refresh_annotation_display()
-        reason = ds.protection_reason()
-        if reason:
-            text += tr("　⚠ 只读预览：") + reason
-        return text
-
-    def _mask_path_for_image(self, image_path: Path) -> Path | None:
-        """返回与图像对应的 mask 路径。
-
-        依次尝试：
-        1) 与图像同目录 ``{stem}_mask.png``（dataset-tool 约定）
-        2) 父目录的兄弟文件夹 ``masks/{stem}.png``（如 ``data/images/a.png`` → ``data/masks/a.png``）
-        3) 图像目录下 ``masks/{stem}.png``
-        4) 标注输出目录中的 ``{stem}_mask.png`` 或 ``{stem}.png``
-        """
-        stem = image_path.stem
-        if stem.endswith("_mask"):
-            stem = stem[:-5]
-        parent = image_path.parent
-        candidates: list[Path] = []
-        # 1) 同目录 stem_mask.png
-        candidates.append(parent / f"{stem}{MASK_SUFFIX}.png")
-        # 2) 与 parent 同级 masks/（常见：data/images/x → data/masks/x.png）
-        if parent.parent.is_dir():
-            sibling_masks = parent.parent / "masks"
-            candidates.append(sibling_masks / f"{stem}.png")
-            candidates.append(sibling_masks / f"{stem}{MASK_SUFFIX}.png")
-        # 3) 当前目录下 masks 子文件夹
-        sub_masks = parent / "masks"
-        candidates.append(sub_masks / f"{stem}.png")
-        candidates.append(sub_masks / f"{stem}{MASK_SUFFIX}.png")
-        # 4) 标注输出目录
-        if self._output_dir is not None and self._output_dir.is_dir():
-            candidates.append(self._output_dir / f"{stem}{MASK_SUFFIX}.png")
-            candidates.append(self._output_dir / f"{stem}.png")
-        for p in candidates:
-            if p.is_file():
-                return p
-        return None
-
-    def _load_existing_mask_if_any(self, image_path: Path, width: int, height: int) -> None:
-        """若存在对应的 mask 文件，则加载到标注层并叠加显示（受透明度调节）；用户可在此基础上继续标注或擦除。"""
-        mask_path = self._mask_path_for_image(image_path)
-        if mask_path is None:
-            return
-        try:
-            from PIL import Image
-            mask_img = Image.open(mask_path)
-            mask_arr = np.array(mask_img)
-        except Exception:
-            return
-        if mask_arr.ndim == 2:
-            fg = mask_arr > 0
-        else:
-            fg = np.any(mask_arr > 0, axis=-1)
-        if fg.shape[0] != height or fg.shape[1] != width:
-            fg_pil = Image.fromarray((fg.astype(np.uint8) * 255))
-            fg_pil = fg_pil.resize((width, height), Image.Resampling.NEAREST)
-            fg = np.array(fg_pil) > 0
-        layer = self._canvas.get_annotation_layer()
-        if layer is not None:
-            layer.apply_mask(fg.astype(np.uint8), is_erase=False)
-            self._canvas.refresh_annotation_display()
 
     def _undo(self) -> None:
         layer = self._canvas.get_annotation_layer()
-        if layer is None or not self._undo_stack.can_undo():
+        if self._pending or self._read_only or layer is None or not self._undo_stack.can_undo():
             return
         prev = self._undo_stack.undo(layer)
         if prev is not None:
-            layer.replace_with(prev)
-            self._canvas.set_annotation_layer(layer)
+            if prev.class_colors != layer.class_colors:
+                prev.set_classes(layer.class_colors)
+            self._canvas.set_annotation_layer(prev)
+            self._select_class()
+            self._annotation_modified = True
             self._canvas.scene().update()
             set_text(self._status_label, "已撤销")
 
@@ -1029,9 +1102,8 @@ class AnnotationTab(QWidget):
         """切换图片前若存在未保存标注则提示。返回 True 表示可以继续切换，False 表示取消切换。"""
         if not self._has_unsaved_annotation():
             return True
-        if self._auto_save_on_switch:
-            self._save_mask()
-            return True
+        if self._auto_save_on_switch and not self._read_only:
+            return self._save_mask()
         dlg = QDialog(self)
         dlg.setWindowTitle("未保存的标注")
         layout = QVBoxLayout(dlg)
@@ -1072,85 +1144,73 @@ class AnnotationTab(QWidget):
         return result_holder[0]
 
     def _save_mask(self) -> bool:
-        """保存当前标注到 mask 文件。返回 True 表示已保存，False 表示未保存（取消或失败）。"""
+        if self._pending:
+            return False
         layer = self._canvas.get_annotation_layer()
         if layer is None:
             QMessageBox.information(self, tr("保存掩码"), tr("请先打开一张图像并标注。"))
             return False
-        if self._current_sample is not None:
-            return self._save_to_dataset(layer.get_foreground_mask())
-        # 优先使用标注输出目录，否则使用上次保存目录（勾选默认保存后自动保存时不弹窗）
-        effective_out_dir = self._output_dir if self._output_dir is not None else self._last_save_dir
-        if effective_out_dir is not None and self._current_image_path is not None:
-            effective_out_dir = Path(effective_out_dir)
-            if effective_out_dir.is_dir():
-                effective_out_dir.mkdir(parents=True, exist_ok=True)
-                stem = self._current_image_path.stem
-                if stem.endswith("_mask"):
-                    stem = stem[:-5]
-                out_path = effective_out_dir / f"{stem}{MASK_SUFFIX}.png"
-                try:
-                    mask = layer.get_foreground_mask()
-                    out = (mask.astype(np.uint8)) * 255
-                    from PIL import Image
-                    Image.fromarray(out).save(out_path)
-                    self._annotation_modified = False
-                    self._last_save_dir = effective_out_dir
-                    set_text(self._status_label, "已保存: {}", out_path.name)
-                    return True
-                except Exception as e:
-                    QMessageBox.warning(self, tr("保存失败"), str(e))
-                    return False
+        if self._read_only or not self._classes:
+            QMessageBox.warning(self, tr("保存失败"), tr("当前样本只读或没有可用的前景类别。"))
+            return False
+        if self._current_sample is not None or self._folder_tile is not None:
+            return self._save_to_dataset(layer.get_class_mask())
+
+        directory = self._output_dir or self._last_save_dir
         default_path = None
         if self._current_image_path is not None:
-            stem = self._current_image_path.stem
-            if stem.endswith("_mask"):
-                stem = stem[:-5]
+            stem = self._current_image_path.stem.removesuffix("_mask")
             default_path = self._current_image_path.parent / f"{stem}{MASK_SUFFIX}.png"
-        start = str(default_path) if default_path else str(QSettings().value("last_dir/annotation_save_mask", str(Path.home())))
-        if default_path and not default_path.parent.exists():
-            start = str(QSettings().value("last_dir/annotation_save_mask", str(Path.home())))
-        path, _ = QFileDialog.getSaveFileName(
-            self, tr("保存掩码"), start, "PNG (*.png)",
-        )
-        if not path:
-            return False
-        path = Path(path)
-        try:
-            mask = layer.get_foreground_mask()
-            out = (mask.astype(np.uint8)) * 255
-            from PIL import Image
-            Image.fromarray(out).save(path)
-            self._annotation_modified = False
-            self._last_save_dir = path.parent
+        if directory and directory.is_dir() and default_path:
+            path = directory / default_path.name
+        else:
+            start = str(default_path or QSettings().value("last_dir/annotation_save_mask", str(Path.home())))
+            filename, _ = QFileDialog.getSaveFileName(self, tr("保存掩码"), start, "PNG (*.png)")
+            if not filename:
+                return False
+            path = Path(filename)
             QSettings().setValue("last_dir/annotation_save_mask", str(path.parent))
-            set_text(self._status_label, "已保存: {}", path.name)
-            return True
-        except Exception as e:
-            QMessageBox.warning(self, tr("保存失败"), str(e))
-            return False
-
-    def _save_to_dataset(self, foreground: np.ndarray) -> bool:
-        dataset_id, sample_id = self._current_sample
-        service = self._platform_app.datasets
         try:
-            ds = service.store.load(dataset_id)
-            sample = ds.save_binary_annotation(sample_id, foreground)
-        except DatasetProtectedError as e:
-            QMessageBox.warning(
-                self, tr("已保护，未保存"),
-                tr("{}\n\n当前标注工具只能写二值掩码。完整的多类别/实例标注需另行扩展；如需二值化，请在「数据集」页先复制数据集，再合并类别。", e),
-            )
+            index = layer.get_class_mask()
+            class_mask.write_mask(path, index, self._classes)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("保存失败"), str(exc))
             return False
-        except DatasetError as e:
-            QMessageBox.warning(self, tr("保存失败"), str(e))
+        self._annotation_modified = False
+        self._last_save_dir = path.parent
+        set_text(self._status_label, "已保存: {}", path.name)
+        if self._platform_app is not None:
+            from ..statistics.sources import publish_mask
+            publish_mask(self._platform_app.statistics, "数据标注", path, index)
+        return True
+
+    def _annotation_dataset(self):
+        if self._folder_tile:
+            root, sample_id = self._folder_tile
+            return DatasetStore(root.parent).load_from_path(root), sample_id
+        dataset_id, sample_id = self._current_sample
+        return self._platform_app.datasets.store.load(dataset_id), sample_id
+
+    def _notify_annotation_saved(self, ds):
+        if self._platform_app and ds.path.parent.resolve() == self._platform_app.datasets.root.resolve():
+            self._platform_app.datasets.notify_changed(ds.id)
+
+    def _save_to_dataset(self, index: np.ndarray) -> bool:
+        try:
+            ds, sample_id = self._annotation_dataset()
+            sample = ds.save_semantic_annotation(sample_id, index)
+        except DatasetProtectedError as exc:
+            QMessageBox.warning(self, tr("已保护，未保存"), str(exc))
             return False
-        except Exception as e:
-            QMessageBox.warning(self, tr("保存失败"), str(e))
+        except Exception as exc:
+            QMessageBox.warning(self, tr("保存失败"), str(exc))
             return False
         self._annotation_modified = False
         set_text(self._status_label, "已保存到数据集「{}」: {}", ds.name, sample.mask)
-        service.notify_changed(dataset_id)
+        if self._platform_app is not None:
+            from ..statistics.sources import publish_mask
+            publish_mask(self._platform_app.statistics, "数据标注", f"{ds.name}/{sample.mask}", index)
+        self._notify_annotation_saved(ds)
         return True
 
     def _on_brush_shape_changed(self, shape: BrushShape) -> None:
@@ -1181,48 +1241,27 @@ class AnnotationTab(QWidget):
             key=lambda x: (str(x).lower(), x.name),
         )
 
-    def _get_sibling_image_list(self) -> list:
-        """仅当前图像所在同级目录内的图像列表，用于 ← → 切换，不跨级、不换路径。"""
-        if self._current_image_path is None or not self._current_image_path.is_file():
-            return []
-        parent = self._current_image_path.parent
-        if not parent.is_dir():
-            return []
-        exts = {e.lower() for e in IMAGE_EXTENSIONS}
-        return sorted(
-            [p for p in parent.iterdir() if p.is_file() and p.suffix.lower() in exts],
-            key=lambda x: x.name.lower(),
-        )
+    def _go_relative(self, delta):
+        self._direction = delta
+        if self._pending:
+            path, ref, _ = self._pending
+        else:
+            path, ref = self._current_image_path, self._current_sample
+        if ref is not None and self._dataset_panel is not None:
+            self._dataset_panel.select_relative(delta)
+        elif path:
+            try:
+                neighbours = self._reader.neighbours(path, delta)
+            except OSError:
+                return
+            if neighbours and neighbours[0]:
+                self._request_file(neighbours[0])
 
     def _go_prev_image(self) -> None:
-        if self._current_sample is not None and self._dataset_panel is not None:
-            self._dataset_panel.select_relative(-1)
-            return
-        if self._current_image_path is None:
-            return
-        images = self._get_sibling_image_list()
-        if not images:
-            return
-        cur = self._current_image_path.resolve()
-        idx = next((i for i, p in enumerate(images) if p.resolve() == cur), -1)
-        if idx <= 0:
-            return
-        self._load_image_at_path(images[idx - 1])
+        self._go_relative(-1)
 
     def _go_next_image(self) -> None:
-        if self._current_sample is not None and self._dataset_panel is not None:
-            self._dataset_panel.select_relative(1)
-            return
-        if self._current_image_path is None:
-            return
-        images = self._get_sibling_image_list()
-        if not images:
-            return
-        cur = self._current_image_path.resolve()
-        idx = next((i for i, p in enumerate(images) if p.resolve() == cur), -1)
-        if idx < 0 or idx >= len(images) - 1:
-            return
-        self._load_image_at_path(images[idx + 1])
+        self._go_relative(1)
 
     def _on_brush_size_changed(self, value: int) -> None:
         self._canvas.set_brush_size(value)
@@ -1238,7 +1277,7 @@ class AnnotationTab(QWidget):
             btn = self._tool_group.checkedButton()
         if btn is self._brush_btn or btn is self._erase_btn:
             self._tool_options_stack.setCurrentIndex(0)
-        elif btn is self._fill_btn:
+        elif btn is self._pointer_btn or btn is self._fill_btn:
             self._tool_options_stack.setCurrentIndex(1)
         elif btn is self._otsu_fill_btn:
             self._tool_options_stack.setCurrentIndex(2)
@@ -1257,6 +1296,7 @@ class AnnotationTab(QWidget):
 
     def _on_tool_changed(self, btn) -> None:
         self._sync_tool_options_page(btn)
+        self._canvas.set_pointer_mode(btn is self._pointer_btn)
         is_sam2 = btn is self._sam2_btn
         self._canvas.set_sam2_mode(is_sam2)
         for it in self._sam2_marker_items:
@@ -1303,7 +1343,7 @@ class AnnotationTab(QWidget):
         self._canvas.set_otsu_threshold(th)
 
     def _run_preprocessing(self) -> None:
-        """对目录执行切块：已标注原图（含 *_mask.png）或直接切割原图。默认源目录为当前工作目录。"""
+        """切分原图目录或已有语义数据集，写入单独的切块数据集。"""
         if self._task_id is not None:
             return
         start = str(Path.home())
@@ -1319,14 +1359,15 @@ class AnnotationTab(QWidget):
             start = str(saved_src)
         source_dir = QFileDialog.getExistingDirectory(
             self,
-            tr("选择原图目录"),
+            tr("选择原图目录或数据集目录"),
             start,
         )
         if not source_dir:
             return
         source_dir = Path(source_dir)
         QSettings().setValue("last_dir/annotation_tiles_source", str(source_dir))
-        tiles_start = str(self._tiles_base_dir) if self._tiles_base_dir and self._tiles_base_dir.is_dir() else str(source_dir)
+        service = getattr(self._platform_app, "datasets", None)
+        tiles_start = str(service.root if service and service.root.is_dir() else source_dir.parent)
         saved_tiles = QSettings().value("last_dir/annotation_tiles_dir", None)
         if saved_tiles and Path(str(saved_tiles)).is_dir():
             tiles_start = str(saved_tiles)
@@ -1335,11 +1376,22 @@ class AnnotationTab(QWidget):
         )
         if not tiles_dir:
             return
-        self._tiles_base_dir = Path(tiles_dir)
+        output = Path(tiles_dir)
+        if (service and output.resolve() == service.root.resolve()) or any(output.iterdir()):
+            name = f"{source_dir.name}_tiles"
+            output = Path(tiles_dir) / name
+            i = 1
+            while output.exists():
+                output = Path(tiles_dir) / f"{name}_{i}"
+                i += 1
         QSettings().setValue("last_dir/annotation_tiles_dir", tiles_dir)
         dlg = QDialog(self)
         dlg.setWindowTitle("切块参数")
         form = QFormLayout(dlg)
+        destination = QLabel(output.as_posix())
+        destination.setTextFormat(Qt.TextFormat.PlainText)
+        destination.setWordWrap(True)
+        form.addRow("输出目录:", destination)
         tile_spin = QSpinBox()
         tile_spin.setRange(64, 2048)
         tile_spin.setValue(DEFAULT_TILE_SIZE)
@@ -1358,6 +1410,7 @@ class AnnotationTab(QWidget):
         translate_ui(dlg)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
+        self._tiles_base_dir = output
         tile_size = tile_spin.value()
         min_ratio = ratio_spin.value()
         self._start_tool_task(
@@ -1387,7 +1440,21 @@ class AnnotationTab(QWidget):
         if not (tile_dir / "meta.json").exists():
             QMessageBox.warning(self, tr("错误"), tr("该目录下无 meta.json"))
             return
+        try:
+            sources = _facade.tile_sources(tile_dir)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, tr("错误"), str(exc))
+            return
+        source = sources[0] if sources else None
+        if len(sources) > 1:
+            source, ok = QInputDialog.getItem(
+                self, tr("拼接还原"), tr("选择要还原的原图"), sources, 0, False,
+            )
+            if not ok:
+                return
         save_start = str(QSettings().value("last_dir/annotation_reassemble_save", str(Path.home())))
+        if source:
+            save_start = str(Path(save_start) / f"{Path(source).name}_restored.png")
         out_path, _ = QFileDialog.getSaveFileName(self, tr("保存还原后的图像"), save_start, "PNG (*.png)")
         if not out_path:
             return
@@ -1397,6 +1464,7 @@ class AnnotationTab(QWidget):
             "annotation.reassemble_tiles",
             {
                 "tile_dir": str(tile_dir),
+                **({"source": source} if source else {}),
                 "output_image_path": str(out_path),
                 "output_mask_path": str(out_path.parent / (out_path.stem + MASK_SUFFIX + ".png")),
             },
@@ -1422,6 +1490,10 @@ class AnnotationTab(QWidget):
         elif kind == "tile":
             count = state.result.metrics["image_count"]
             if count:
+                QSettings().setValue("last_dir/annotation_reassemble_dir", str(self._tiles_base_dir))
+                service = getattr(self._platform_app, "datasets", None)
+                if service and self._tiles_base_dir.parent.resolve() == service.root.resolve():
+                    service.notify_changed(self._tiles_base_dir.name)
                 QMessageBox.information(self, tr("完成"), tr("已对 {} 张图执行切块，结果写入: {}", count, self._tiles_base_dir))
             else:
                 QMessageBox.warning(self, tr("切块"), tr("源目录中未找到可切块的图像。"))

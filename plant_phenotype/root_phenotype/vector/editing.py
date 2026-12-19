@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import math
 
+from .drag import ControlDrag
 from .models import EditResult, ParentAttachment, RootDocument, validate_document
 
 
@@ -37,6 +38,25 @@ def _move_attachment_children(doc, parent, node):
     return affected
 
 
+def _move_control(doc, root, node, x, y, scale):
+    drag = ControlDrag(doc, root.id, node.id, scale)
+    spans = drag.positions(x, y)
+    for rid, span in spans.items():
+        axis = doc.root_by_id(rid)
+        for index, px, py in span:
+            # Width belongs to this cross section. Keep its ID, value and
+            # measurement source when displacing the centreline.
+            sample = axis.nodes[index]
+            sample.x, sample.y = px, py
+        # Mark the actual edit and moved branch origins, not every sample.
+        _lock(node if axis is root else axis.nodes[0])
+    if spans and node is root.nodes[0]:
+        for mark in doc.base_marks:
+            if mark.root_id == root.id:
+                mark.x, mark.y = node.x, node.y
+    return spans.keys()
+
+
 def apply_edit(document: RootDocument, command: dict) -> EditResult:
     doc = document.clone()
     kind = command.get('type')
@@ -49,6 +69,13 @@ def apply_edit(document: RootDocument, command: dict) -> EditResult:
                 raise ValueError('每像素对应毫米数必须为正数')
         doc.source.mm_per_pixel = value
         doc.config.mm_per_pixel = value
+        if 'diameter_bins' in command:
+            bins = command.get('diameter_bins')
+            doc.config.diameter_bins = tuple(sorted(set(float(v) for v in bins))) if bins else None
+        affected = [r.id for r in doc.roots]
+    elif kind == 'set_diameter_bins':
+        bins = command.get('diameter_bins')
+        doc.config.diameter_bins = tuple(sorted(set(float(v) for v in bins))) if bins else None
         affected = [r.id for r in doc.roots]
     else:
         root = doc.root_by_id(command.get('root_id', ''))
@@ -62,10 +89,13 @@ def apply_edit(document: RootDocument, command: dict) -> EditResult:
                 raise ValueError('节点必须位于图像范围内')
             if root.parent_attachment and node is root.nodes[0]:
                 raise ValueError('子根基部由父根附着节点控制；请移动父节点或重新附着')
-            node.x, node.y = x, y
-            node.diameter_px, node.diameter_source = None, 'missing'
-            _lock(node)
-            affected.extend(_move_attachment_children(doc, root, node))
+            if doc.is_crown_trace or doc.is_dicot_trace:
+                affected.extend(_move_control(doc, root, node, x, y, command.get("control_scale", 1.0)))
+            else:
+                node.x, node.y = x, y
+                node.diameter_px, node.diameter_source = None, 'missing'
+                _lock(node)
+                affected.extend(_move_attachment_children(doc, root, node))
         elif kind == 'set_diameter':
             node = _node(root, command['node_id'])
             value = command.get('diameter_px')
@@ -121,7 +151,12 @@ def apply_edit(document: RootDocument, command: dict) -> EditResult:
             if doc.root_order(root.id) is None:
                 raise ValueError('请先指定基部或父根，才能确认主侧根归属')
             root.review_state = 'confirmed'
+            if doc.is_dicot_trace and root.base_mark_id:
+                doc.dicot['alternative'] = []
         elif kind == 'delete_root':
+            if doc.is_dicot_trace:
+                doc.dicot.setdefault("deleted", []).append(root.id)
+                doc.dicot.setdefault("deleted_tips", []).append([root.nodes[-1].x, root.nodes[-1].y])
             removed = {root.id}
             if command.get('subtree', False):
                 while True:
@@ -149,17 +184,24 @@ def apply_edit(document: RootDocument, command: dict) -> EditResult:
             raise ValueError(f'未知编辑命令: {kind}')
     doc.revision = document.revision + 1
     validate_document(doc)
+    if doc.is_dicot_trace:
+        from .dicot import sort_laterals
+        sort_laterals(doc)
     return EditResult(doc, sorted(set(affected)))
 
 
 def _preserve_edits(previous: RootDocument, candidate: RootDocument) -> None:
     """A rebuild may change identities, but must not erase manual geometry."""
+    roots = {r.id: r for r in candidate.roots}
     for old in previous.roots:
         protected = [n for n in old.nodes if 'manual_locked' in n.tags]
         manual_parent = 'manual_parent' in old.quality_flags
         manual_direction = 'manual_direction' in old.quality_flags
-        targets = [r for r in candidate.roots if r.id == old.id]
-        if not targets:
+        if not protected and not manual_parent and not manual_direction and old.review_state != 'confirmed':
+            continue
+        if old.id in roots:
+            targets = [roots[old.id]]
+        else:
             targets = [r for r in candidate.roots if set(r.source_segment_ids).intersection(old.source_segment_ids)]
         if old.review_state == 'confirmed':
             for target in targets:
@@ -200,7 +242,7 @@ def _preserve_edits(previous: RootDocument, candidate: RootDocument) -> None:
     # Parent overrides can introduce a cycle into an otherwise valid rebuild.
     # Check before recursively synchronizing attachment coordinates.
     for r in candidate.roots:
-        candidate.root_order(r.id)
+        candidate._root_order(r.id, roots)
     for r in candidate.roots:
         for n in r.nodes:
             if 'manual_locked' in n.tags:
@@ -208,7 +250,7 @@ def _preserve_edits(previous: RootDocument, candidate: RootDocument) -> None:
 
 
 def resolve_decisions(document: RootDocument, decisions: dict, *, check_cancel=None) -> EditResult:
-    from .resolve import rebuild_document
+    from .resolve import _assemble_document
     doc = document.clone()
     by_id = {d.id: d for d in doc.junction_decisions}
     for junction_id, alternative_id in decisions.items():
@@ -222,7 +264,7 @@ def resolve_decisions(document: RootDocument, decisions: dict, *, check_cancel=N
         d.source = 'manual'
     if check_cancel:
         check_cancel()
-    updated = rebuild_document(doc, check_cancel=check_cancel)
+    updated = _assemble_document(doc, previous=document, check_cancel=check_cancel)
     updated.revision = document.revision + 1
     validate_document(updated)
     if check_cancel:

@@ -18,7 +18,10 @@ def load_image_uint8_rgb(path: str):
 
     encoded = np.fromfile(path, dtype=np.uint8)
     try:
-        bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR) if encoded.size else None
+        # Dataset masks, annotation and ROI use the stored pixel grid. Applying
+        # EXIF here would rotate or mirror only the image, not its labels.
+        flags = cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION
+        bgr = cv2.imdecode(encoded, flags) if encoded.size else None
     except cv2.error:
         bgr = None
     if bgr is not None:

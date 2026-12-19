@@ -32,11 +32,13 @@ class TabManager:
         tab_widget: Any,
         app: Any,
         parent: Any,
+        *,
+        hidden: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         """按 order 将 workspace 区 Tab 加入 QTabWidget，返回 id -> widget。"""
         out: dict[str, Any] = {}
         for c in self.contributions():
-            if c.area != "workspace":
+            if c.area != "workspace" or c.id in hidden:
                 continue
             w = c.factory(app, parent)
             w.setObjectName(c.id)

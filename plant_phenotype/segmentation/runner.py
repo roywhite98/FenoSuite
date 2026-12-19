@@ -5,15 +5,20 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Callable, List, Tuple
 
+import cv2
 import numpy as np
 
+from plant_phenotype.datasets import mask_io
+from plant_phenotype.datasets.schema import LabelClass
 from plant_phenotype.image_io import load_image_uint8_rgb
 
 from plant_phenotype.segmentation.predict import (
     run_batch_prediction as _run_batch_prediction,
     ModelHolder,
+    advanced_prediction_options,
+    prediction_classes,
+    prediction_parameters,
     _check_cancel,
-    run_prediction,
 )
 
 
@@ -22,48 +27,66 @@ def _load_image_rgb_uint8(path: str) -> np.ndarray:
 
 
 def overlay_mask_on_image(
-    image_rgb: np.ndarray, mask: np.ndarray, color: Tuple[int, int, int] = (0, 255, 0), alpha: float = 0.45
+    image_rgb: np.ndarray, mask: np.ndarray, color: Tuple[int, int, int] = (0, 255, 0), alpha: float = 0.45,
+    classes: list[LabelClass] | None = None,
 ) -> np.ndarray:
-    """将二值 mask 以半透明颜色叠加到原图上。mask 为 0/255，返回 RGB 图。"""
-    out = image_rgb.astype(np.float32)
-    m = (mask > 0).astype(np.float32)[:, :, np.newaxis]
+    """按类别颜色半透明叠加。旧二值模型沿用指定的单色。"""
+    if classes:
+        return mask_io.overlay(image_rgb, mask, classes, alpha)
     c = np.array(color, dtype=np.float32)
-    out = out * (1 - alpha * m) + (c * alpha * m)
+    opacity = np.float32(alpha)
+    weight = np.float32(1) - opacity
+    if image_rgb.dtype == np.uint8:
+        levels = np.arange(256, dtype=np.float32)[:, None, None]
+        table = np.clip(levels * weight + c * opacity, 0, 255).astype(np.uint8)
+        out = cv2.LUT(image_rgb, table)
+        cv2.copyTo(image_rgb, (mask <= 0).view(np.uint8), out)
+        return out
+    out = image_rgb.astype(np.float32)
+    foreground = mask > 0
+    out[foreground] = out[foreground] * weight + c * opacity
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def run_single_preview(
-    config_path: str,
     checkpoint_path: str,
     image_path: str,
     no_cuda: bool = False,
     cancel: Callable[[], bool] | None = None,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """单张图像预测，用于预览。返回 (原图 RGB HWC, 二值 mask 0/255)。"""
-    import torch
-    _check_cancel(cancel)
-    device = torch.device("cuda" if torch.cuda.is_available() and not no_cuda else "cpu")
-    model, cfg = ModelHolder.get(checkpoint_path, device)
-    predict_cfg = cfg.get("predict", {})
-    threshold = predict_cfg.get("threshold", 0.5)
-    remove_small = predict_cfg.get("remove_small_objects", 0)
-    train_cfg = cfg.get("train", {})
-    raw_ps = train_cfg.get("patch_size", [512, 512])
-    if isinstance(raw_ps, (list, tuple)) and len(raw_ps) >= 2:
-        patch_size = (max(1, int(raw_ps[0])), max(1, int(raw_ps[1])))
-    elif isinstance(raw_ps, (int, float)):
-        p = max(1, int(raw_ps))
-        patch_size = (p, p)
-    else:
-        patch_size = (512, 512)
-    mask = run_prediction(model, image_path, device, patch_size, threshold, remove_small, cancel=cancel)
+    *, include_classes: bool = False,
+    threshold: float | None = None,
+    remove_small_objects: int | None = None,
+    tta: bool | None = None,
+    hysteresis_low: float | None = None,
+    sliding_window: bool | None = None,
+    overlap: float | None = None,
+    line_callback: Callable[[str], None] | None = None,
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, list[LabelClass]]:
+    """单张图像预测，可将前景类别表连同原图和掩码一起返回。"""
+    session = ModelHolder(checkpoint_path, no_cuda, cancel, line_callback or print)
+    cfg = session.cfg
+    classes = prediction_classes(cfg)
+    patch_size, threshold, remove_small = prediction_parameters(cfg, threshold, remove_small_objects)
+    adv = advanced_prediction_options(
+        cfg, sliding_window=sliding_window, overlap=overlap,
+        tta=tta, hysteresis_low=hysteresis_low,
+    )
     _check_cancel(cancel)
     img_rgb = _load_image_rgb_uint8(image_path)
+    mask = session.predict(
+        image_path, patch_size, threshold, remove_small,
+        image=img_rgb, class_ids=[c.id for c in classes],
+        sliding_window=adv["sliding_window"], overlap=adv["overlap"],
+        tta=adv["tta"], hysteresis_low=adv["hysteresis_low"],
+        normalize=adv["normalize"],
+    )
+    _check_cancel(cancel)
+    if include_classes:
+        return img_rgb, mask, classes
     return img_rgb, mask
 
 
 def run_batch_prediction(
-    config_path: str,
     checkpoint_path: str,
     image_dir: str,
     output_dir: str,
@@ -72,6 +95,14 @@ def run_batch_prediction(
     line_callback: Optional[Callable[[str], None]] = None,
     image_files: Optional[List[str]] = None,
     cancel: Callable[[], bool] | None = None,
+    *,
+    threshold: float | None = None,
+    remove_small_objects: int | None = None,
+    tta: bool | None = None,
+    hysteresis_low: float | None = None,
+    save_prob: bool | None = None,
+    sliding_window: bool | None = None,
+    overlap: float | None = None,
 ) -> tuple[int, List[str]]:
     """
     对 image_dir 下所有图片（或 image_files 指定的文件）做语义分割，结果写入 output_dir/masks/。
@@ -80,7 +111,13 @@ def run_batch_prediction(
     """
     # segment_task_root 已废弃，保留参数兼容
     return _run_batch_prediction(
-        config_path=config_path,
+        threshold=threshold,
+        remove_small_objects=remove_small_objects,
+        tta=tta,
+        hysteresis_low=hysteresis_low,
+        save_prob=save_prob,
+        sliding_window=sliding_window,
+        overlap=overlap,
         checkpoint_path=checkpoint_path,
         image_dir=image_dir,
         output_dir=output_dir,

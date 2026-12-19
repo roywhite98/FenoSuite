@@ -73,11 +73,11 @@ class GatedFusionModule(nn.Module):
 
 
 class ResidualRefinementModule(nn.Module):
-    def __init__(self, in_channels: int, hidden_channels: int = 64):
+    def __init__(self, in_channels: int, hidden_channels: int = 64, out_channels: int = 1):
         super().__init__()
         self.conv1 = nn.Sequential(nn.Conv2d(in_channels, hidden_channels, 3, padding=1, bias=False), nn.BatchNorm2d(hidden_channels), nn.ReLU(inplace=True))
         self.conv2 = nn.Sequential(nn.Conv2d(hidden_channels, hidden_channels, 3, padding=1, bias=False), nn.BatchNorm2d(hidden_channels), nn.ReLU(inplace=True))
-        self.conv3 = nn.Conv2d(hidden_channels, 1, 1)
+        self.conv3 = nn.Conv2d(hidden_channels, out_channels, 1)
 
     def forward(self, x: torch.Tensor, prev_pred: torch.Tensor) -> torch.Tensor:
         if prev_pred.shape[-2:] != x.shape[-2:]:
@@ -144,7 +144,7 @@ def build_refinement_module(name: str, in_channels: int, out_channels: int = 1, 
     if name == "gated_fusion":
         return GatedFusionModule(in_channels, out_channels)
     if name == "residual_refine":
-        return ResidualRefinementModule(in_channels, kwargs.get("hidden_channels", 64))
+        return ResidualRefinementModule(in_channels, kwargs.get("hidden_channels", 64), out_channels)
     if name == "multi_scale_refine":
         return MultiScaleRefinementModule(in_channels, kwargs.get("scales", [0.5, 1.0, 2.0]))
     raise ValueError(f"Unsupported refinement module: {name}. Supported: {REFINEMENT_MODULES}")

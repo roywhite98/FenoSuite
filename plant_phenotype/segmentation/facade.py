@@ -2,10 +2,10 @@
 """图像分割对外门面（预览 / 批量 / 叠加）。"""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 import numpy as np
+from plant_phenotype.datasets.schema import LabelClass
 
 from plant_phenotype.segmentation.runner import (
     overlay_mask_on_image as _overlay_mask_on_image,
@@ -17,17 +17,28 @@ from plant_phenotype.segmentation.runner import (
 class SegmentationFacade:
     def preview(
         self,
-        config_path: str,
         checkpoint_path: str,
         image_path: str,
         no_cuda: bool = False,
         cancel: Callable[[], bool] | None = None,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        return _run_single_preview(config_path, checkpoint_path, image_path, no_cuda, cancel=cancel)
+        *, include_classes: bool = False,
+        threshold: float | None = None,
+        remove_small_objects: int | None = None,
+        tta: bool | None = None,
+        hysteresis_low: float | None = None,
+        sliding_window: bool | None = None,
+        overlap: float | None = None,
+        line_callback: Callable[[str], None] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, list[LabelClass]]:
+        return _run_single_preview(
+            checkpoint_path, image_path, no_cuda, cancel=cancel, line_callback=line_callback,
+            include_classes=include_classes, threshold=threshold,
+            remove_small_objects=remove_small_objects, tta=tta,
+            hysteresis_low=hysteresis_low, sliding_window=sliding_window, overlap=overlap,
+        )
 
     def batch_predict(
         self,
-        config_path: str,
         checkpoint_path: str,
         image_dir: str,
         output_dir: str,
@@ -35,9 +46,23 @@ class SegmentationFacade:
         line_callback: Optional[Callable[[str], None]] = None,
         image_files: Optional[List[str]] = None,
         cancel: Callable[[], bool] | None = None,
+        *,
+        threshold: float | None = None,
+        remove_small_objects: int | None = None,
+        tta: bool | None = None,
+        hysteresis_low: float | None = None,
+        save_prob: bool | None = None,
+        sliding_window: bool | None = None,
+        overlap: float | None = None,
     ) -> Tuple[int, List]:
         return _run_batch_prediction(
-            config_path=config_path,
+            threshold=threshold,
+            remove_small_objects=remove_small_objects,
+            tta=tta,
+            hysteresis_low=hysteresis_low,
+            save_prob=save_prob,
+            sliding_window=sliding_window,
+            overlap=overlap,
             checkpoint_path=checkpoint_path,
             image_dir=image_dir,
             output_dir=output_dir,
@@ -53,11 +78,9 @@ class SegmentationFacade:
         mask: np.ndarray,
         color: Tuple[int, int, int] = (0, 255, 0),
         alpha: float = 0.45,
+        classes: list[LabelClass] | None = None,
     ) -> np.ndarray:
-        return _overlay_mask_on_image(image_rgb, mask, color=color, alpha=alpha)
-
-    def default_config_path(self) -> Path:
-        return Path(__file__).resolve().parents[1] / "resources" / "configs" / "unet.yaml"
+        return _overlay_mask_on_image(image_rgb, mask, color=color, alpha=alpha, classes=classes)
 
 
 _default_facade = SegmentationFacade()

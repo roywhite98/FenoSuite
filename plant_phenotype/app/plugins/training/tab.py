@@ -10,6 +10,9 @@ from plant_phenotype.gui.i18n import tr
 
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import (
+    QButtonGroup,
+    QStackedWidget,
+    QSpinBox,
     QCheckBox,
     QComboBox,
     QGridLayout,
@@ -30,6 +33,7 @@ from plant_phenotype.training.facade import get_facade
 from plant_phenotype.training.ssh_client import DEFAULT_REMOTE_DIR, DEFAULT_REMOTE_PYTHON
 
 from .log_messages import training_log_text
+from .auto_panel import AutoPanel
 
 # 默认配置路径（包内）
 DEFAULT_CONFIG = get_facade().default_config_path()
@@ -54,6 +58,20 @@ class TrainingTab(QWidget):
         layout.setContentsMargins(12, 8, 12, 12)
         layout.setSpacing(8)
 
+        self._detection = False
+        self._manual_paths = {}
+        self._detector_checkpoint = None
+        self._modes = QButtonGroup(self)
+        self._panels = QStackedWidget()
+        switch = QHBoxLayout()
+        for index, label in enumerate(("普通训练", "自动训练", "目标检测")):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setChecked(index == 0)
+            self._modes.addButton(button, index)
+            switch.addWidget(button)
+        switch.addStretch()
+        layout.addLayout(switch)
         settings = QSettings()
         mode_grp = QGroupBox("训练方式")
         mode_ly = QHBoxLayout(mode_grp)
@@ -137,6 +155,7 @@ class TrainingTab(QWidget):
         self._data_edit = QLineEdit()
         if self._dataset_service() is not None:
             self._data_edit.setPlaceholderText("当前数据集")
+        self._data_edit.textChanged.connect(self._data_edit.setToolTip)
         grid.addWidget(self._data_edit, 1, 1)
         btn_data = QPushButton("浏览")
         btn_data.clicked.connect(self._browse_data)
@@ -155,9 +174,37 @@ class TrainingTab(QWidget):
         btn_resume = QPushButton("浏览")
         btn_resume.clicked.connect(self._browse_resume)
         grid.addWidget(btn_resume, 3, 2)
+        self._finetune_check = QCheckBox("仅加载权重微调")
+        self._finetune_check.setToolTip("微调会重置轮次、优化器与最佳指标。取消勾选可断点续训。")
+        grid.addWidget(self._finetune_check, 3, 3)
 
         layout.addWidget(grp)
 
+        self._det_options = QWidget()
+        det_options = QHBoxLayout(self._det_options)
+        det_options.setContentsMargins(0, 0, 0, 0)
+        det_options.addWidget(QLabel("Faster R-CNN · ResNet-50 FPN"))
+        det_options.addWidget(QLabel("语义掩码转框"))
+        self._box_mode = QComboBox()
+        self._box_mode.addItem("按配置文件", None)
+        self._box_mode.addItem("每类一个整体框", "whole")
+        self._box_mode.addItem("每个连通区域一个框", "components")
+        self._box_mode.setToolTip("实例掩码和 YOLO 标注直接使用各自的目标框。")
+        det_options.addWidget(self._box_mode)
+        det_options.addWidget(QLabel("训练轮数"))
+        self._det_epochs = QSpinBox()
+        self._det_epochs.setRange(0, 100000)
+        self._det_epochs.setSpecialValueText("按配置文件")
+        det_options.addWidget(self._det_epochs)
+        det_options.addStretch()
+        self._det_options.hide()
+        layout.addWidget(self._det_options)
+        self._manual_fields = [grid.itemAtPosition(row, col).widget()
+                               for row in (0, 3) for col in range(4)]
+        self._paths_group = grp
+        normal = QWidget()
+        normal_layout = QVBoxLayout(normal)
+        normal_layout.setContentsMargins(0, 0, 0, 0)
         btn_layout = QHBoxLayout()
         self._start_btn = QPushButton("开始训练")
         self._start_btn.setProperty("mdRole", "filled")
@@ -167,18 +214,58 @@ class TrainingTab(QWidget):
         self._stop_btn.setEnabled(False)
         self._stop_btn.clicked.connect(self._stop_task)
         btn_layout.addWidget(self._stop_btn)
+        self._predict_detector = QPushButton("在预测页使用")
+        self._predict_detector.clicked.connect(self._open_detector)
+        self._predict_detector.hide()
+        btn_layout.addWidget(self._predict_detector)
         btn_layout.addStretch(1)
-        layout.addLayout(btn_layout)
+        normal_layout.addLayout(btn_layout)
 
         self._log = QPlainTextEdit()
         self._log.setReadOnly(True)
         self._log.setPlaceholderText("训练日志")
-        layout.addWidget(self._log)
+        normal_layout.addWidget(self._log)
+        self._auto = AutoPanel(self)
+        self._panels.addWidget(normal)
+        self._panels.addWidget(self._auto)
+        self._modes.idClicked.connect(self._select_task)
+        self._panels.currentChanged.connect(self._change_panel)
+        for edit in (self._data_edit, self._save_edit, self._ssh_addr_edit, self._ssh_python_edit, self._ssh_dir_edit):
+            edit.textChanged.connect(self._auto.invalidate)
+        self._mode_combo.currentIndexChanged.connect(self._auto.invalidate)
+        layout.addWidget(self._panels, 1)
         match_width([btn_cfg, btn_preview_yaml, btn_data, btn_save, btn_resume, btn_key, self._stop_btn], self._start_btn)
 
         self._on_mode_changed()
         if platform_app is not None and platform_app.tasks is not None:
             platform_app.tasks.task_state_changed.connect(self._on_task_state_changed)
+
+    def _select_task(self, index):
+        detection = index == 2
+        if detection != self._detection:
+            edits = (self._config_edit, self._resume_edit, self._save_edit)
+            self._manual_paths[self._detection] = ([edit.text() for edit in edits], self._finetune_check.isChecked())
+            defaults = ([DEFAULT_CONFIG.with_name("fasterrcnn.yaml").as_posix(), "", ""], False)
+            paths, finetune = self._manual_paths.get(detection, defaults)
+            for edit, value in zip(edits, paths):
+                edit.setText(value)
+            self._finetune_check.setChecked(finetune)
+            self._detection = detection
+            self._clear_log()
+        self._panels.setCurrentIndex(1 if index == 1 else 0)
+        self._det_options.setVisible(detection)
+        self._predict_detector.setVisible(detection and bool(self._detector_checkpoint))
+
+    def _open_detector(self):
+        window = self.window()
+        page = window.tab_segmentation()
+        if page is not None and page.use_detector(self._detector_checkpoint):
+            window._tabs.setCurrentWidget(page)
+
+    def _change_panel(self, index):
+        for field in self._manual_fields:
+            field.setVisible(index == 0)
+        self._on_mode_changed()
 
     def _dataset_service(self):
         return getattr(self._platform_app, "datasets", None)
@@ -188,9 +275,9 @@ class TrainingTab(QWidget):
         return not self._data_edit.text().strip() and self._dataset_service() is not None
 
     def _resolve_dataset_root(self) -> Optional[str]:
-        """校验当前数据集可用于二值训练，返回其目录；不可用时提示并返回 None。"""
+        """校验当前数据集可用于语义分割训练。"""
         from plant_phenotype.datasets.store import DatasetError
-        from plant_phenotype.datasets.training_source import binary_training_splits
+        from plant_phenotype.datasets.training_source import semantic_training_data
         from plant_phenotype.datasets.schema import split_label
 
         try:
@@ -201,8 +288,19 @@ class TrainingTab(QWidget):
         if ds is None:
             QMessageBox.warning(self, tr("训练"), tr("请选择数据集或数据目录。"))
             return None
+        if self._detection:
+            return str(ds.path)
+        include_predicted = False
+        cfg_path = self._config_edit.text().strip()
+        if cfg_path and Path(cfg_path).is_file():
+            try:
+                import yaml
+                cfg_data = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8")) or {}
+                include_predicted = bool(cfg_data.get("data", {}).get("include_predicted", False))
+            except Exception:
+                include_predicted = False
         try:
-            groups = binary_training_splits(ds.path)
+            groups, _ = semantic_training_data(ds.path, include_predicted=include_predicted)
         except DatasetError as e:
             QMessageBox.warning(self, tr("训练"), tr("数据集「{}」不能用于当前训练:\n{}", ds.name, training_log_text(str(e))))
             return None
@@ -223,7 +321,7 @@ class TrainingTab(QWidget):
     def _on_mode_changed(self) -> None:
         mode = self._mode_combo.currentData()
         self._ssh_grp.setVisible(mode == MODE_SSH)
-        self._use_cpu_check.setVisible(mode == MODE_LOCAL)
+        self._use_cpu_check.setVisible(mode == MODE_LOCAL and self._panels.currentIndex() == 0)
 
     def _browse_ssh_key(self) -> None:
         path = browse_file(self, tr("选择 SSH 私钥"), "last_dir/ssh_key", "All (*)", str(Path.home() / ".ssh"))
@@ -265,10 +363,24 @@ class TrainingTab(QWidget):
         self._start_btn.setEnabled(not running)
         self._ssh_test_btn.setEnabled(not running)
         self._stop_btn.setEnabled(running)
+        self._det_options.setEnabled(not running)
+        self._predict_detector.setEnabled(not running)
+        self._auto.busy = running
+        self._auto.update_controls()
+        self._mode_combo.setEnabled(not running)
+        self._use_cpu_check.setEnabled(not running)
+        self._paths_group.setEnabled(not running)
+        self._ssh_grp.setEnabled(not running)
+        for button in self._modes.buttons():
+            button.setEnabled(not running)
 
     def _stop_task(self) -> None:
         if self._task_id is not None and self._platform_app is not None and self._platform_app.tasks is not None:
-            self._append_log(lambda: tr("正在停止…"))
+            if self._panels.currentIndex() == 1:
+                self._auto.stop.setEnabled(False)
+                self._auto.summary.setText(tr("正在停止…"))
+            else:
+                self._append_log(lambda: tr("正在停止…"))
             self._stop_btn.setEnabled(False)
             self._platform_app.tasks.cancel(self._task_id)
 
@@ -278,8 +390,12 @@ class TrainingTab(QWidget):
         inputs = self._ssh_inputs()
         if inputs is None:
             return
-        self._clear_log()
-        self._append_log(lambda: tr("正在连接并检查远端训练环境…"))
+        if self._panels.currentIndex() == 1:
+            self._auto.pages.setCurrentWidget(self._auto.log)
+            self._auto.log.appendPlainText(tr("正在连接并检查远端训练环境…"))
+        else:
+            self._clear_log()
+            self._append_log(lambda: tr("正在连接并检查远端训练环境…"))
         self._run_task("training.ssh_check", inputs, is_check=True)
 
     def _browse_config(self) -> None:
@@ -353,6 +469,19 @@ class TrainingTab(QWidget):
             QMessageBox.warning(self, tr("训练"), tr("继续训练权重文件不存在: {}", resume_from))
             return
 
+        finetune = self._finetune_check.isChecked()
+        if self._detection:
+            if not data_root:
+                QMessageBox.warning(self, tr("训练"), tr("请选择数据集或数据目录。"))
+                return
+            inputs = self._ssh_inputs() if mode == MODE_SSH else {"use_cpu": self._use_cpu_check.isChecked()}
+            if inputs is None:
+                return
+            inputs.update(mode=mode, config_path=config_path, data_root=data_root, save_dir=save_dir,
+                          resume_from=resume_from, finetune=finetune, box_mode=self._box_mode.currentData(),
+                          epochs=self._det_epochs.value() or None)
+            self._run_task("training.detect", inputs)
+            return
         if mode == MODE_SSH:
             if not data_root:
                 QMessageBox.warning(self, tr("训练"), tr("请选择要上传的数据集或目录。"))
@@ -360,7 +489,8 @@ class TrainingTab(QWidget):
             inputs = self._ssh_inputs()
             if inputs is None:
                 return
-            inputs.update(config_path=config_path, data_root=data_root, save_dir=save_dir, resume_from=resume_from)
+            inputs.update(config_path=config_path, data_root=data_root, save_dir=save_dir,
+                          resume_from=resume_from, finetune=finetune)
             self._run_task("training.ssh_train", inputs)
             return
 
@@ -372,23 +502,41 @@ class TrainingTab(QWidget):
                 "save_dir": save_dir,
                 "use_cpu": self._use_cpu_check.isChecked(),
                 "resume_from": resume_from,
+                "finetune": finetune,
             },
         )
 
     def _on_task_state_changed(self, state) -> None:
         if state.id != self._task_id:
             return
+        auto = self._panels.currentIndex() == 1
         for line in state.logs[self._task_logs_shown:]:
-            self._append_log(line)
+            if auto:
+                try:
+                    self._auto.line(line)
+                except (ValueError, KeyError, TypeError) as exc:
+                    self._auto.log.appendPlainText(tr("无法读取训练事件 · {}", exc))
+            else:
+                self._append_log(line)
         self._task_logs_shown = len(state.logs)
         if state.status not in ("success", "failed", "cancelled"):
             return
         self._task_id = None
         self._set_running(False)
+        if auto:
+            self._auto.completed(state)
+            if self._task_is_check:
+                self._auto.log.appendPlainText(tr(state.message))
+            return
         if state.status == "cancelled":
             self._append_log(lambda: tr("已停止"))
         elif state.status == "failed":
             self._on_finished_error(state.error or state.message)
+        elif state.tool_id == "training.detect":
+            path = state.result.metrics["checkpoint"]
+            self._detector_checkpoint = path
+            self._predict_detector.show()
+            self._append_log(lambda: tr("检测训练完成 · {}", path))
         elif self._task_is_check:
             message = state.message
             self._append_log(lambda: tr(message))
@@ -434,6 +582,9 @@ class TrainingTab(QWidget):
     def _on_finished_error(self, msg: str) -> None:
         self._append_log(lambda: tr("错误: {}", training_log_text(msg)))
         QMessageBox.critical(self, tr("连接失败") if self._task_is_check else tr("训练失败"), training_log_text(msg))
+
+    def detach_remote(self) -> None:
+        self._auto.detach_request.set()
 
     def wait_workers(self) -> None:
         """关闭前等待后台线程结束。"""

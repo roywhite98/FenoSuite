@@ -180,4 +180,5 @@ def compute_all_stats(
     detail = compute_detailed_edges(G, edge_level, min_root_length, min_root_diameter)
     if apply_zscore and not detail.empty:
         detail = zscore_columns(detail, ["length", "diameter", "curvature"])
+        detail.attrs["zscore"] = True
     return summary, detail

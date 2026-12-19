@@ -15,6 +15,7 @@ class TrainingFacade:
         *,
         use_cpu: bool = False,
         resume_from: Optional[str] = None,
+        finetune: bool = False,
         line_callback: Optional[Callable[[str], None]] = None,
     ) -> None:
         from plant_phenotype.training.train import run_training as _run_training
@@ -26,6 +27,7 @@ class TrainingFacade:
             line_callback=line_callback,
             use_cpu=use_cpu,
             resume_from=resume_from,
+            finetune=finetune,
         )
 
     def run_ssh(
@@ -36,6 +38,7 @@ class TrainingFacade:
         save_dir: str,
         *,
         resume_from: Optional[str] = None,
+        finetune: bool = False,
         auto_install: bool = False,
         line_callback: Optional[Callable[[str], None]] = None,
         should_cancel: Optional[Callable[[], bool]] = None,
@@ -48,6 +51,7 @@ class TrainingFacade:
             data_root=data_root,
             save_dir=save_dir,
             resume_from=resume_from,
+            finetune=finetune,
             auto_install=auto_install,
             line_callback=line_callback,
             should_cancel=should_cancel,

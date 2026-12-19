@@ -94,6 +94,7 @@ def translate_ui(root: QWidget) -> None:
                 _static(w, "label", w.text(), w.setText)
         elif isinstance(w, QAbstractButton):
             _static(w, "button", w.text(), w.setText)
+            _static(w, "accessibleName", w.accessibleName(), w.setAccessibleName)
         elif isinstance(w, QGroupBox):
             _static(w, "group", w.title(), w.setTitle)
         elif isinstance(w, (QLineEdit, QPlainTextEdit)):

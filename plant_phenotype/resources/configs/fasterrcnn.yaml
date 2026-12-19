@@ -1,0 +1,19 @@
+# Faster R-CNN · ResNet-50 FPN
+task: detection
+model:
+  name: fasterrcnn_resnet50_fpn
+  image_size: 512
+  # auto uses cached ImageNet weights when available. No network access required.
+  backbone_weights: auto
+data:
+  # Semantic masks only. whole = one box per class, components = one per connected region.
+  box_mode: whole
+  min_area: 8
+train:
+  epochs: 40
+  batch_size: 2
+  lr: 0.0025
+  weight_decay: 0.0005
+  patience: 10
+  horizontal_flip: true
+  save_dir: ./workspace/runs/detection

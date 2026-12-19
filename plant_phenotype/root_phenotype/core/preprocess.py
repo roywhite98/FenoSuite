@@ -18,14 +18,13 @@ def get_component_at_pixel(
     h, w = mask.shape
     if not (0 <= row < h and 0 <= col < w):
         return None
-    binary = (np.asarray(mask) > 0).astype(np.uint8)
-    num_labels, labels, _, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    label_at = labels[row, col]
-    if label_at == 0:
+    if not (mask[row, col] > 0):
         return None
-    out = np.zeros_like(binary, dtype=np.uint8)
-    out[labels == label_at] = 255
-    return out
+    binary = np.ascontiguousarray(mask > 0).view(np.uint8)
+    cv2.floodFill(binary, None, (col, row), 255, flags=8)
+    np.equal(binary, 255, out=binary)
+    binary *= 255
+    return binary
 
 
 def denoise_and_remove_small_components(
@@ -37,10 +36,7 @@ def denoise_and_remove_small_components(
     """
     形态学去噪后剔除小连通域。
     """
-    if mask.dtype != np.uint8:
-        mask = (np.asarray(mask) > 0).astype(np.uint8) * 255
-    else:
-        mask = (mask > 0).astype(np.uint8) * 255
+    mask = np.ascontiguousarray(mask > 0).view(np.uint8)
 
     kernel = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE, (morph_kernel_size, morph_kernel_size)
@@ -49,10 +45,11 @@ def denoise_and_remove_small_components(
     if morph_open:
         cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, kernel)
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
-    out = np.zeros_like(cleaned)
-    for i in range(1, num_labels):
-        area = stats[i, cv2.CC_STAT_AREA]
-        if area >= min_component_area:
-            out[labels == i] = 255
-    return out
+    if min_component_area <= 1:
+        return cleaned * 255
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
+    # Map all labels in one pass, independent of the number of surviving roots.
+    keep = (stats[:, cv2.CC_STAT_AREA] >= min_component_area).astype(np.uint8)
+    keep[0] = 0
+    keep *= 255
+    return keep[labels]

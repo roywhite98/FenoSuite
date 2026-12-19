@@ -1,10 +1,13 @@
 """标注层：与图像同尺寸的 RGBA 图层，支持笔刷/橡皮/油漆桶。"""
 from __future__ import annotations
 
+import cv2
 import numpy as np
 from collections import deque
 from enum import Enum
 from typing import Tuple, Optional
+
+from plant_phenotype.datasets.mask_io import label_ids, palette_rgba
 
 
 class BrushShape(Enum):
@@ -53,20 +56,47 @@ def _otsu_threshold(gray: np.ndarray) -> int:
     return best_t
 
 
+def _gray(image: np.ndarray, dtype=np.uint8) -> np.ndarray:
+    """Keep the integer luminance rounding used by existing annotations."""
+    if image.ndim == 2:
+        return image.astype(dtype, copy=False)
+    gray = np.empty(image.shape[:2], dtype=dtype)
+    rows = max(1, 524288 // image.shape[1])
+    for start in range(0, len(image), rows):
+        block = image[start:start + rows]
+        acc = np.int32 if dtype == np.int32 else np.uint32
+        gray[start:start + rows] = (
+            block[:, :, 0].astype(acc) * 299
+            + block[:, :, 1].astype(acc) * 587
+            + block[:, :, 2].astype(acc) * 114
+        ) // 1000
+    return gray
+
+
+def _limited_fill(component, x, y, limit):
+    """Keep the original left/right/up/down BFS order when a fill is capped."""
+    padded = np.pad(component.view(np.uint8), 1)
+    stride = padded.shape[1]
+    pixels = memoryview(padded).cast('B')
+    seed = (y + 1) * stride + x + 1
+    queue = deque([seed])
+    pixels[seed] = 2
+    count = 1
+    while queue and count < limit:
+        pos = queue.popleft()
+        for neighbor in (pos - 1, pos + 1, pos - stride, pos + stride):
+            if pixels[neighbor] == 1:
+                pixels[neighbor] = 2
+                queue.append(neighbor)
+                count += 1
+    return padded[1:-1, 1:-1] == 2
+
+
 def otsu_threshold_for_image(image: np.ndarray) -> int:
     """根据图像（H,W）或（H,W,3）计算大津阈值，供 UI 设置阈值滑块。"""
     if image is None or image.size == 0:
         return 128
-    if image.ndim == 2:
-        gray = image.astype(np.uint8)
-    else:
-        gray = (
-            image[:, :, 0].astype(np.uint32) * 299
-            + image[:, :, 1].astype(np.uint32) * 587
-            + image[:, :, 2].astype(np.uint32) * 114
-        ) // 1000
-        gray = gray.astype(np.uint8)
-    return _otsu_threshold(gray)
+    return _otsu_threshold(_gray(image))
 
 
 class AnnotationLayer:
@@ -76,24 +106,79 @@ class AnnotationLayer:
         self.width = width
         self.height = height
         self.color = color
-        self._data = np.zeros((height, width, 4), dtype=np.uint8)
+        # 空层不分配 RGBA；常见的 8 位类别层只保留一份可编辑编号图。
+        self._data: Optional[np.ndarray] = None
+        self.class_colors = {}
+        self.active_class = 1
+        self._labels = None
+        self._palette = None
+
+    def set_classes(self, colors: dict[int, tuple[int, int, int]], index=None) -> None:
+        """类别编号独立于显示颜色。只更新调色板时保留已有像素。"""
+        if not colors or min(colors) < 1 or max(colors) > 65535:
+            raise ValueError("前景类别编号应在 1 到 65535 之间")
+        last = int(max(colors))
+        dtype = np.uint8 if last <= 255 else np.uint16
+        lut = np.zeros((256 if last <= 255 else 65536, 4), np.uint8)
+        for cid, rgb in colors.items():
+            lut[cid] = (*rgb, 255)
+        if index is None:
+            index = self._labels
+        if index is None:
+            labels = np.zeros((self.height, self.width), dtype)
+            if self._data is not None:
+                labels[self._data[:, :, 3] != 0] = next(iter(colors))
+        elif index is self._labels and self.class_colors.keys() <= colors.keys():
+            # 仅补充类别或改色时，已有编号仍有效，无需再次扫描像素。
+            labels = index.astype(dtype, copy=False)
+        else:
+            if index.shape != (self.height, self.width) or index.dtype.kind not in "ui":
+                raise ValueError("需要与原图尺寸一致的整数类别编号图。")
+            if index.size and ((index.dtype.kind == "i" and index.min() < 0) or index.max() > last):
+                raise ValueError("掩码含未定义的类别编号")
+            if len(colors) != last and any(i and i not in colors for i in label_ids(index)):
+                raise ValueError("掩码含未定义的类别编号")
+            # 调色板变化可复用自己的数组，外部输入（包括预取缓存）必须隔离。
+            labels = index.astype(dtype, order="C", copy=index is not self._labels)
+        self._labels = labels
+        self._palette = lut
+        self._data = None
+        self.class_colors = dict(colors)
+        self.select_class(self.active_class if self.active_class in colors else next(iter(colors)))
+
+    def select_class(self, class_id: int) -> None:
+        self.color = self.class_colors[class_id]
+        self.active_class = class_id
+
+    def get_class_mask(self) -> np.ndarray:
+        if self._labels is None:
+            return self.get_foreground_mask().view(np.uint8)
+        return self._labels.copy()
 
     def clear(self) -> None:
-        self._data.fill(0)
+        if self._data is not None:
+            self._data.fill(0)
+        if self._labels is not None:
+            self._labels.fill(0)
 
     def copy(self) -> AnnotationLayer:
         other = AnnotationLayer(self.width, self.height, self.color)
-        other._data = self._data.copy()
+        other.replace_with(self)
         return other
 
     def get_foreground_mask(self) -> np.ndarray:
+        if self._labels is not None:
+            return self._labels != 0
+        if self._data is None:
+            return np.zeros((self.height, self.width), bool)
         return self._data[:, :, 3] > 0
 
     def get_mask_rgb(self) -> np.ndarray:
-        out = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-        fg = self.get_foreground_mask()
-        out[fg] = self.color
-        return out
+        if self._labels is not None:
+            return self._palette[:, :3][self._labels]
+        if self._data is None:
+            return np.zeros((self.height, self.width, 3), np.uint8)
+        return self._data[:, :, :3].copy()
 
     def _clamp(self, x: int, y: int) -> Tuple[int, int]:
         return (max(0, min(self.width - 1, x)), max(0, min(self.height - 1, y)))
@@ -125,18 +210,37 @@ class AnnotationLayer:
         if x0 >= x1 or y0 >= y1:
             return
         k = kernel[ky0:ky1, kx0:kx1]
-        if is_erase:
-            self._data[y0:y1, x0:x1, 3] = np.where(k, 0, self._data[y0:y1, x0:x1, 3])
-            self._data[y0:y1, x0:x1, :3] = np.where(
-                k[..., None], 0, self._data[y0:y1, x0:x1, :3]
-            )
-        else:
-            self._data[y0:y1, x0:x1, :3] = np.where(
-                k[..., None], self.color, self._data[y0:y1, x0:x1, :3]
-            )
-            self._data[y0:y1, x0:x1, 3] = np.where(
-                k, 255, self._data[y0:y1, x0:x1, 3]
-            )
+        self._paint(np.s_[y0:y1, x0:x1], k.view(bool), is_erase)
+
+    def _paint(self, rect, mask, is_erase):
+        if self._labels is not None:
+            self._labels[rect][mask] = 0 if is_erase else self.active_class
+            if self._data is None:
+                return
+        if self._data is None:
+            if is_erase:
+                return
+            self._data = np.zeros((self.height, self.width, 4), np.uint8)
+        target = self._data[rect]
+        # A single masked write updates all four channels together.
+        value = 0 if is_erase else np.array((*self.color, 255), np.uint8).view(np.uint32)[0]
+        target.view(np.uint32)[..., 0][mask] = value
+
+    def _fill_component(self, region, x, y, is_erase, max_pixels):
+        # inRange returns 0/255. Mark only the seed's four-connected region.
+        region[y, x] = 255
+        area, _, _, (left, top, width, height) = cv2.floodFill(region, None, (x, y), 1, flags=4)
+        rect = np.s_[top:top + height, left:left + width]
+        selected = region[rect] == 1
+        if area > max_pixels:
+            selected = _limited_fill(selected, x - left, y - top, max_pixels)
+            dx, dy, width, height = cv2.boundingRect(selected.view(np.uint8))
+            left += dx
+            top += dy
+            rect = np.s_[top:top + height, left:left + width]
+            selected = selected[dy:dy + height, dx:dx + width]
+        self._paint(rect, selected, is_erase)
+        return left, top, width, height
 
     def stroke(
         self,
@@ -175,42 +279,17 @@ class AnnotationLayer:
         base_image: Optional[np.ndarray] = None,
         tolerance: int = 32,
         max_pixels: int = 2_000_000,
-    ) -> None:
+    ) -> Optional[tuple[int, int, int, int]]:
         x, y = self._clamp(x, y)
         if base_image is None or base_image.shape[:2] != (self.height, self.width):
             return
-        if base_image.ndim == 2:
-            ref = np.stack([base_image.astype(np.int32)] * 3, axis=-1)
-        else:
-            ref = base_image[:, :, :3].astype(np.int32)
-        target = ref[y, x].copy()
-        visited = np.zeros((self.height, self.width), dtype=bool)
-        q: deque = deque([(x, y)])
-        visited[y, x] = True
-        to_fill: list = [(x, y)]
-        while q and len(to_fill) < max_pixels:
-            cx, cy = q.popleft()
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                nx, ny = cx + dx, cy + dy
-                if nx < 0 or nx >= self.width or ny < 0 or ny >= self.height:
-                    continue
-                if visited[ny, nx]:
-                    continue
-                diff = np.abs(ref[ny, nx] - target)
-                if np.any(diff > tolerance):
-                    continue
-                visited[ny, nx] = True
-                to_fill.append((nx, ny))
-                q.append((nx, ny))
-        if not to_fill:
-            return
-        if is_erase:
-            for cx, cy in to_fill:
-                self._data[cy, cx, :] = 0
-        else:
-            for cx, cy in to_fill:
-                self._data[cy, cx, :3] = self.color
-                self._data[cy, cx, 3] = 255
+        ref = base_image if base_image.ndim == 2 else base_image[:, :, :3]
+        if ref.dtype != np.uint8:
+            ref = ref.astype(np.int32)
+        seed = np.atleast_1d(ref[y, x]).astype(np.int64)
+        low, high = (seed - tolerance).tolist(), (seed + tolerance).tolist()
+        region = cv2.inRange(ref, tuple(low), tuple(high))
+        return self._fill_component(region, x, y, is_erase, max_pixels)
 
     def fill_at_otsu(
         self,
@@ -220,51 +299,17 @@ class AnnotationLayer:
         base_image: Optional[np.ndarray] = None,
         threshold: int = 128,
         max_pixels: int = 2_000_000,
-    ) -> None:
+    ) -> Optional[tuple[int, int, int, int]]:
         """基于阈值的填充：先对底图二值化（阈值为 0–255，可由大津法得到），再从点击处连通填充。"""
         x, y = self._clamp(x, y)
         threshold = max(0, min(255, threshold))
         if base_image is None or base_image.shape[:2] != (self.height, self.width):
             return
-        if base_image.ndim == 2:
-            gray = base_image.astype(np.uint8)
-        else:
-            gray = (
-                base_image[:, :, 0].astype(np.uint32) * 299
-                + base_image[:, :, 1].astype(np.uint32) * 587
-                + base_image[:, :, 2].astype(np.uint32) * 114
-            ) // 1000
-            gray = gray.astype(np.uint8)
-        # 与点击点同侧的像素：若点击处 >= 阈值则填 >= 阈值的连通域，否则填 <= 阈值的连通域
-        click_val = gray[y, x]
-        if click_val >= threshold:
-            region = gray >= threshold
-        else:
-            region = gray <= threshold
-        visited = np.zeros_like(region, dtype=bool)
-        q: deque = deque([(x, y)])
-        visited[y, x] = True
-        to_fill: list = [(x, y)]
-        while q and len(to_fill) < max_pixels:
-            cx, cy = q.popleft()
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                nx, ny = cx + dx, cy + dy
-                if nx < 0 or nx >= self.width or ny < 0 or ny >= self.height:
-                    continue
-                if visited[ny, nx] or not region[ny, nx]:
-                    continue
-                visited[ny, nx] = True
-                to_fill.append((nx, ny))
-                q.append((nx, ny))
-        if not to_fill:
-            return
-        if is_erase:
-            for cx, cy in to_fill:
-                self._data[cy, cx, :] = 0
-        else:
-            for cx, cy in to_fill:
-                self._data[cy, cx, :3] = self.color
-                self._data[cy, cx, 3] = 255
+        gray = _gray(base_image)
+        # Equality belongs to both ranges, including clicks below the threshold.
+        low, high = (threshold, 255) if gray[y, x] >= threshold else (0, threshold)
+        region = cv2.inRange(gray, int(low), int(high))
+        return self._fill_component(region, x, y, is_erase, max_pixels)
 
     def fill_at_region_growing(
         self,
@@ -274,66 +319,52 @@ class AnnotationLayer:
         base_image: Optional[np.ndarray] = None,
         tolerance: int = 32,
         max_pixels: int = 2_000_000,
-    ) -> None:
+    ) -> Optional[tuple[int, int, int, int]]:
         """区域增长法填充：从种子点出发，将灰度与种子点差值在 tolerance 内的连通像素填入。"""
         x, y = self._clamp(x, y)
         tolerance = max(0, min(255, tolerance))
         if base_image is None or base_image.shape[:2] != (self.height, self.width):
             return
-        if base_image.ndim == 2:
-            gray = base_image.astype(np.int32)
-        else:
-            gray = (
-                base_image[:, :, 0].astype(np.int32) * 299
-                + base_image[:, :, 1].astype(np.int32) * 587
-                + base_image[:, :, 2].astype(np.int32) * 114
-            ) // 1000
-        seed_val = int(gray[y, x])
-        visited = np.zeros((self.height, self.width), dtype=bool)
-        q: deque = deque([(x, y)])
-        visited[y, x] = True
-        to_fill: list = [(x, y)]
-        while q and len(to_fill) < max_pixels:
-            cx, cy = q.popleft()
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                nx, ny = cx + dx, cy + dy
-                if nx < 0 or nx >= self.width or ny < 0 or ny >= self.height:
-                    continue
-                if visited[ny, nx]:
-                    continue
-                if abs(int(gray[ny, nx]) - seed_val) > tolerance:
-                    continue
-                visited[ny, nx] = True
-                to_fill.append((nx, ny))
-                q.append((nx, ny))
-        if not to_fill:
-            return
-        if is_erase:
-            for cx, cy in to_fill:
-                self._data[cy, cx, :] = 0
-        else:
-            for cx, cy in to_fill:
-                self._data[cy, cx, :3] = self.color
-                self._data[cy, cx, 3] = 255
+        gray = _gray(base_image, np.int32)
+        seed = int(gray[y, x])
+        region = cv2.inRange(gray, int(seed - tolerance), int(seed + tolerance))
+        return self._fill_component(region, x, y, is_erase, max_pixels)
 
     def apply_mask(self, mask: np.ndarray, is_erase: bool = False) -> None:
         if mask.shape[:2] != (self.height, self.width):
             return
-        m = mask.astype(bool) if mask.ndim == 2 else (mask.any(axis=-1) if mask.ndim == 3 else np.zeros((self.height, self.width), dtype=bool))
-        if is_erase:
-            self._data[m, 3] = 0
-            self._data[m, :3] = 0
-        else:
-            self._data[m, :3] = self.color
-            self._data[m, 3] = 255
+        if mask.ndim == 2:
+            self._paint(..., mask.astype(bool, copy=False), is_erase)
+        elif mask.ndim == 3:
+            self._paint(..., mask.any(axis=-1), is_erase)
 
     def replace_with(self, other: AnnotationLayer) -> None:
         if other.width != self.width or other.height != self.height:
             raise ValueError("size mismatch")
-        self._data = other._data.copy()
+        self._data = other._data.copy() if other._labels is None and other._data is not None else None
+        self._labels = None if other._labels is None else other._labels.copy()
+        self._palette = other._palette
+        self.class_colors = other.class_colors.copy()
+        self.active_class = other.active_class
+        self.color = other.color
+
+    def get_display_data(self) -> Optional[np.ndarray]:
+        """只读显示缓冲区。返回二维索引图、RGBA 图或空层。"""
+        if self._labels is None:
+            return self._data
+        if self._labels.dtype == np.uint8:
+            return self._labels
+        # Qt 没有 16 位索引图。首次显示时展开一次，后续仅更新编辑区域。
+        return self.get_data_readonly()
 
     def get_rgba(self) -> np.ndarray:
-        return self._data.copy()
+        if self._data is not None:
+            return self._data.copy()
+        if self._labels is None:
+            return np.zeros((self.height, self.width, 4), np.uint8)
+        return palette_rgba(self._labels, self._palette)
 
     def get_data_readonly(self) -> np.ndarray:
+        if self._data is None:
+            self._data = self.get_rgba()
         return self._data

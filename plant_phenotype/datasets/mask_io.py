@@ -6,16 +6,25 @@
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Iterable, Mapping
 
 import numpy as np
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from plant_phenotype.datasets.schema import LabelClass
 
 LOSSLESS_MASK_EXTENSIONS = (".png", ".tif", ".tiff", ".bmp")
 MAX_COLOR_KEYS = 256
+_CLASSES = "plant_phenotype_classes"
+
+
+def read_mask_classes(path: str | Path) -> list[LabelClass]:
+    """独立标注和分割 PNG 中的前景类别表，旧二值文件返回空列表。"""
+    with Image.open(path) as im:
+        metadata = im.info.get(_CLASSES)
+    return [LabelClass.from_dict(item) for item in json.loads(metadata)] if metadata else []
 
 
 def read_image_size(path: str | Path) -> tuple[int, int]:
@@ -24,8 +33,8 @@ def read_image_size(path: str | Path) -> tuple[int, int]:
         return int(im.width), int(im.height)
 
 
-def read_raw_mask(path: str | Path) -> np.ndarray:
-    """读取掩码原始值：灰度/调色板返回 (H,W)，彩色返回 (H,W,3)。三通道相同的 RGB 视为灰度。"""
+def read_raw_mask(path: str | Path, *, preserve_rgb: bool = False) -> np.ndarray:
+    """读取掩码原始值。默认将三通道相同的 RGB 视为灰度，批量颜色映射可保留 RGB。"""
     with Image.open(path) as im:
         if im.mode in ("1",):
             arr = np.array(im.convert("L"))
@@ -42,7 +51,7 @@ def read_raw_mask(path: str | Path) -> np.ndarray:
             arr = arr.astype(np.int64)
         else:
             arr = np.array(im.convert("RGB"))
-    if arr.ndim == 3:
+    if arr.ndim == 3 and not preserve_rgb:
         if arr.shape[2] == 1:
             arr = arr[:, :, 0]
         elif np.array_equal(arr[:, :, 0], arr[:, :, 1]) and np.array_equal(arr[:, :, 0], arr[:, :, 2]):
@@ -118,14 +127,18 @@ def to_storage_dtype(index: np.ndarray) -> np.ndarray:
     raise ValueError(f"类别编号 {mx} 超出 16 位 PNG 范围")
 
 
-def write_label_mask(path: str | Path, index: np.ndarray) -> None:
+def write_label_mask(path: str | Path, index: np.ndarray, classes: Iterable[LabelClass] | None = None) -> None:
     """写入类别编号图（PNG 无损；≤255 用 8 位，否则 16 位）。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     arr = to_storage_dtype(np.asarray(index))
     img = Image.fromarray(arr)
     tmp = path.with_name(path.name + ".tmp.png")
-    img.save(tmp, format="PNG")
+    info = None
+    if classes is not None:
+        info = PngImagePlugin.PngInfo()
+        info.add_itxt(_CLASSES, json.dumps([c.to_dict() for c in classes], ensure_ascii=False))
+    img.save(tmp, format="PNG", pnginfo=info)
     tmp.replace(path)
 
 
@@ -166,6 +179,31 @@ def preview_mask_rgb(index: np.ndarray) -> np.ndarray:
     return rgb
 
 
+def label_ids(index: np.ndarray) -> list[int]:
+    """用直方图查找编号，避免对整张掩码排序。"""
+    if index.size and index.dtype in (np.uint8, np.uint16):
+        import cv2
+        bins = 1 << (index.itemsize * 8)
+        counts = cv2.calcHist([index], [0], None, [bins], [0, bins])
+        return np.flatnonzero(counts).tolist()
+    return np.unique(index).tolist()
+
+
+def palette_rgba(index: np.ndarray, palette: np.ndarray) -> np.ndarray:
+    """单次查表得到四通道像素，仅用于显示，原始类别编号不变。"""
+    import cv2
+    # Treat each RGBA tuple as one opaque 32-bit value, preserving byte order.
+    table = palette.view(np.int32).reshape(-1)
+    try:
+        pixels = cv2.LUT(index, table)
+    except cv2.error:
+        # Older OpenCV builds support only 8-bit LUT input.
+        pixels = np.empty(index.shape, np.int32)
+        for start in range(0, len(index), 256):
+            pixels[start:start + 256] = table[index[start:start + 256]]
+    return pixels.view(np.uint8).reshape(*index.shape, 4)
+
+
 def colorize(index: np.ndarray, classes: Iterable[LabelClass]) -> np.ndarray:
     """类别编号图 → RGB；未定义类别显示为品红以便发现。"""
     h, w = index.shape[:2]
@@ -190,16 +228,32 @@ def overlay(image_rgb: np.ndarray, index: np.ndarray, classes: Iterable[LabelCla
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-def load_rgb(path: str | Path) -> np.ndarray:
+def display_rgb(im: Image.Image) -> Image.Image:
+    """保持存储像素方向。高位深图统一按整幅极值归一化，限量分配临时数组。"""
+    if im.mode == "RGB":
+        return im
+    if im.mode in ("I", "I;16", "I;16B", "I;16L", "I;16N", "F"):
+        raw = np.asarray(im)
+        mn, mx = float(np.nanmin(raw)), float(np.nanmax(raw))
+        out = np.zeros(raw.shape, dtype=np.uint8)
+        if mx > mn:
+            for start in range(0, im.height, 256):
+                rows = slice(start, start + 256)
+                scaled = raw[rows].astype(np.float64)
+                scaled -= mn
+                scaled /= mx - mn
+                scaled *= 255
+                out[rows] = np.nan_to_num(scaled, copy=False, posinf=255, neginf=0)
+        return Image.fromarray(out).convert("RGB")
+    if im.mode == "RGBA":
+        bg = Image.new("RGB", im.size, (255, 255, 255))
+        bg.paste(im, mask=im.getchannel("A"))
+        return bg
+    return im.convert("RGB")
+
+
+def load_rgb(path: str | Path, *, readonly: bool = False) -> np.ndarray:
     """读取原图为 8 位 RGB，兼容 16 位/浮点 TIFF、调色板、RGBA。"""
     with Image.open(path) as im:
-        if im.mode in ("I", "I;16", "I;16B", "I;16L", "I;16N", "F"):
-            arr = np.array(im).astype(np.float64)
-            mn, mx = float(np.nanmin(arr)), float(np.nanmax(arr))
-            arr = (arr - mn) / (mx - mn) * 255 if mx > mn else np.zeros_like(arr)
-            return np.stack([np.nan_to_num(arr).astype(np.uint8)] * 3, axis=-1)
-        if im.mode == "RGBA":
-            bg = Image.new("RGB", im.size, (255, 255, 255))
-            bg.paste(im, mask=im.getchannel("A"))
-            return np.array(bg)
-        return np.array(im.convert("RGB"))
+        rgb = display_rgb(im)
+        return np.asarray(rgb) if readonly else np.array(rgb)

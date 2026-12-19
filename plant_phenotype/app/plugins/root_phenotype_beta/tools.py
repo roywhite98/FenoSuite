@@ -5,14 +5,15 @@ from plant_phenotype.app.task_models import Artifact, ToolResult, ToolSpec
 from plant_phenotype.root_phenotype.facade import get_facade
 
 
-def _result(inputs, document, message):
+def vector_request_metrics(inputs):
+    return {key: inputs.get(key) for key in ("request_id", "document_id", "revision", "source_fingerprint")}
+
+
+def vector_result(inputs, document, message):
     return ToolResult(
         status="success", message=message,
         artifacts=[Artifact(id="vector_document", kind="object", data=document)],
-        metrics={"request_id": inputs.get("request_id"),
-                 "document_id": inputs.get("document_id"),
-                 "revision": inputs.get("revision"),
-                 "source_fingerprint": inputs.get("source_fingerprint")},
+        metrics=vector_request_metrics(inputs),
     )
 
 
@@ -48,7 +49,7 @@ class RootVectorAnalyzeTool:
             progress=reporter.progress, check_cancel=cancel.raise_if_cancelled,
         )
         cancel.raise_if_cancelled()
-        return _result(inputs, result.document, "矢量解析完成")
+        return vector_result(inputs, result.document, "矢量解析完成")
 
 
 class RootVectorResolveTool:
@@ -70,4 +71,4 @@ class RootVectorResolveTool:
             inputs["document"], inputs["decisions"], check_cancel=cancel.raise_if_cancelled,
         )
         cancel.raise_if_cancelled()
-        return _result(inputs, result.document, "接续已更新")
+        return vector_result(inputs, result.document, "接续已更新")

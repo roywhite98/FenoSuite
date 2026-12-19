@@ -16,7 +16,7 @@ from plant_phenotype.annotation.inference.sam2_onnx import (
 )
 from plant_phenotype.annotation.layer import AnnotationLayer, BrushShape, otsu_threshold_for_image
 from plant_phenotype.annotation.processing import run_preprocessing_on_dir
-from plant_phenotype.annotation.reassemble import reassemble_from_tiles
+from plant_phenotype.annotation.reassemble import reassemble_from_tiles, tile_sources
 from plant_phenotype.annotation.undo import UndoStack
 from plant_phenotype.annotation.config import (
     DEFAULT_MIN_FOREGROUND_RATIO,
@@ -52,18 +52,23 @@ class AnnotationFacade:
             min_foreground_ratio=min_foreground_ratio,
         )
 
+    def tile_sources(self, tile_dir: Path | str) -> list[str]:
+        return tile_sources(Path(tile_dir))
+
     def reassemble_tiles(
         self,
         tile_dir: Path | str,
         output_image_path: Optional[Path | str] = None,
         output_mask_path: Optional[Path | str] = None,
         use_predicted_mask: bool = False,
+        source: str | None = None,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         return reassemble_from_tiles(
             Path(tile_dir),
             output_image_path=Path(output_image_path) if output_image_path else None,
             output_mask_path=Path(output_mask_path) if output_mask_path else None,
             use_predicted_mask=use_predicted_mask,
+            source=source,
         )
 
     def compute_otsu_threshold(self, image: np.ndarray) -> int:

@@ -1,0 +1,83 @@
+# HITL 少样本迭代微调配置（容忍粗糙人工标注 + 置信度过滤伪标签 + 拓扑连通性）
+# 推荐用法：配合「仅加载权重微调」选项从上一轮 best_model.pth 热启动微调。
+
+experiment_name: root_hitl_finetune
+
+data:
+  root_dir: ./workspace/datasets/data
+  images_dir: "images"
+  masks_dir: "masks"
+  mask_suffix: "_mask"
+  train_val_split: 0.8
+  image_ext: .tif
+  mask_ext: .png
+  # 对齐 ImageNet 预训练骨干统计量（预测会自动从权重配置中读取匹配）
+  normalize: auto
+  # 设为 true 可把带概率图的预测样本作为置信度过滤伪标签并入训练（验证集仍只用已标注样本）
+  include_predicted: false
+
+train:
+  epochs: 80
+  batch_size: 4
+  num_workers: 4
+  lr: 3.0e-4
+  encoder_lr_scale: 0.1
+  warmup_epochs: 5
+  weight_decay: 1.0e-4
+  amp: true
+  finetune: true
+  save_dir: ./workspace/runs/hitl_finetune
+  log_interval: 10
+  patch_size: [512, 512]
+  # 细长根系前景引导裁剪概率（减少纯背景无效裁剪）
+  foreground_crop_prob: 0.6
+  oversample_foreground: 1.0
+  undersample_background: 1.0
+  # 伪标签相对人工标注的采样上限比例（1.0 表示最多 1:1）
+  pseudo_max_ratio: 1.0
+  # 原尺度滑窗验证，与训练和预测尺度保持一致
+  val_mode: sliding_window
+  val_overlap: 0.25
+  max_grad_norm: 12.0
+  lr_schedule: cosine
+  early_stop_patience: 20
+  enable_augmentation: true
+  enable_visualization: true
+
+model:
+  name: unet
+  encoder_name: resnet50
+  encoder_weights: imagenet
+  freeze_encoder_stages: [layer1]
+  in_channels: 3
+  classes: 1
+
+loss:
+  type: bce_dice
+  bce_weight: 0.5
+  dice_weight: 0.5
+  pos_weight: 3.0
+  use_weight_mask: false
+  foreground_weight: 3.0
+  # 容忍低质量/粗糙人工标注：标签平滑 + 预热后软自举纠偏 + 边缘软化
+  label_smoothing: 0.05
+  bootstrap_weight: 0.2
+  bootstrap_warmup_epochs: 5
+  boundary_ignore_width: 1
+  # 细长根系中心线连通性损失
+  cldice_weight: 0.2
+  cldice_iters: 3
+  # 伪标签高/低置信度阈值与损失权重（中间模糊区自动设为 Ignore）
+  pseudo_high_thresh: 0.9
+  pseudo_low_thresh: 0.1
+  pseudo_loss_weight: 0.5
+
+predict:
+  threshold: 0.5
+  # 双阈值滞后连接（留 0 关闭；如 0.25 可沿高置信种子补全暗弱细根）
+  hysteresis_low: 0.25
+  remove_small_objects: 50
+  sliding_window: true
+  overlap: 0.25
+  tta: false
+  save_prob: true

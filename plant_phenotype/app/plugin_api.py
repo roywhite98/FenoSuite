@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -35,13 +36,19 @@ class Plugin(Protocol):
 class PlatformApp:
     """插件注册入口；GUI Shell 持有单例并传给各 Tab / Tool。"""
 
-    def __init__(self, datasets_root: str | Path | None = None) -> None:
+    def __init__(self, datasets_root: str | Path | None = None, *, statistics_path: Path | None = None) -> None:
+        self._statistics_path = statistics_path
         self.context = DataContext()
         self.datasets = DatasetService(datasets_root)
         self.tools = ToolRegistry()
         self.tabs = TabManager()
         self.viewers = ResultViewerRegistry()
         self._tasks: QtTaskRunner | None = None
+
+    @cached_property
+    def statistics(self):
+        from .statistics import StatisticsStore
+        return StatisticsStore(self._statistics_path)
 
     def set_task_runner(self, runner: QtTaskRunner | None) -> None:
         self._tasks = runner

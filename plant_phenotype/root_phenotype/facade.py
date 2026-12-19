@@ -106,6 +106,24 @@ class PhenotypingFacade:
                                config=config, document_id=document_id,
                                progress=progress, check_cancel=check_cancel, selection_points=selection_points)
 
+    def crown_mask_preview(self, mask_path, config):
+        from .vector.crown import preprocess_crown_mask
+        from .vector.features import load_mask
+        binary = preprocess_crown_mask(load_mask(mask_path), VectorAnalysisConfig.from_dict(config))
+        return binary.astype(np.uint8) * 255
+
+    def trace_crown_vectors(self, mask_path, *, original_image_path=None, base=None,
+                            config=None, document_id=None, progress=None, check_cancel=None):
+        from .vector.crown import trace_crown_vectors
+        return trace_crown_vectors(mask_path, original_image_path=original_image_path, base=base,
+                                   config=config, document_id=document_id, progress=progress,
+                                   check_cancel=check_cancel)
+
+    def analyze_crown_laterals(self, document, *, min_length=None, progress=None, check_cancel=None):
+        from .vector.crown_laterals import analyze_crown_laterals
+        return analyze_crown_laterals(document, min_length=min_length, progress=progress,
+                                      check_cancel=check_cancel)
+
     def resolve_vectors(self, document, decisions, *, check_cancel=None):
         from .vector.editing import resolve_decisions
         return resolve_decisions(document, decisions, check_cancel=check_cancel)
@@ -118,6 +136,32 @@ class PhenotypingFacade:
         from .vector.metrics import measure_vectors
         return measure_vectors(document)
 
+    def measure_vector_global_traits(self, document, *, diameter_bins=None, mask=None):
+        from .traits import compute_vector_global_traits
+        return compute_vector_global_traits(document, diameter_bins=diameter_bins, mask=mask)
+
+    def recompute_global_traits(self, result: PipelineResult, *, mm_per_pixel=None, diameter_bins=None) -> PipelineResult:
+        """在不重新骨架化的前提下，按新比例尺或径级断点重算整体表型与径级分布。"""
+        from .traits import compute_mask_skeleton_traits
+        analysis_mask = getattr(result, "analysis_mask", None)
+        if analysis_mask is None:
+            analysis_mask = getattr(result, "mask", None)
+        skel = getattr(result, "skeleton", None)
+        if analysis_mask is None or skel is None or not np.asarray(skel).size:
+            return result
+        traits_res = compute_mask_skeleton_traits(
+            analysis_mask,
+            skel,
+            mm_per_pixel=mm_per_pixel,
+            diameter_bins=diameter_bins,
+        )
+        result.mm_per_pixel = traits_res.mm_per_pixel
+        result.diameter_bins = traits_res.diameter_bins
+        result.global_traits = traits_res.metrics
+        result.global_traits_df = traits_res.metrics_df
+        result.diameter_histogram_df = traits_res.diameter_histogram_df
+        return result
+
     def save_vector_document(self, document, path):
         from .vector.io import save_document
         return save_document(document, path)
@@ -126,9 +170,9 @@ class PhenotypingFacade:
         from .vector.io import load_document
         return load_document(path)
 
-    def export_vector_tables(self, document, path):
+    def export_vector_tables(self, document, path, *, include_global_traits: bool = False):
         from .vector.io import export_tables
-        return export_tables(document, path)
+        return export_tables(document, path, include_global_traits=include_global_traits)
 
     def export_vector_svg(self, document, path):
         from .vector.io import export_svg
@@ -137,6 +181,14 @@ class PhenotypingFacade:
     def vector_root_color(self, root_id, document=None):
         from .vector.io import root_color
         return root_color(root_id, document)
+
+    def vector_control_indices(self, nodes, scale, selected_id=None):
+        from .vector.controls import control_indices
+        return control_indices(nodes, scale, selected_id)
+
+    def vector_control_drag(self, document, root_id, node_id, scale):
+        from .vector.drag import ControlDrag
+        return ControlDrag(document, root_id, node_id, scale)
 
     def vector_source_matches(self, document):
         """Check the original mask content before reusing stored observations."""

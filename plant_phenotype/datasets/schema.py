@@ -25,6 +25,7 @@ DATASET_FILE = "dataset.json"
 SAMPLES_FILE = "samples.json"
 IMAGES_DIR = "images"
 MASKS_DIR = "masks"
+PROBS_DIR = "probs"
 REPORTS_DIR = "reports"
 
 TaskType = Literal["semantic", "instance"]
@@ -123,6 +124,9 @@ class Sample:
     source: str | None = None
     instances: list[InstanceRecord] = field(default_factory=list)
     split: str | None = None
+    exclude_from_training: bool = False
+    uncertainty: float | None = None
+    prob_mask: str | None = None
 
     @property
     def has_annotation(self) -> bool:
@@ -146,12 +150,19 @@ class Sample:
             d["source"] = self.source
         if self.split:
             d["split"] = self.split
+        if self.exclude_from_training:
+            d["exclude_from_training"] = True
+        if self.uncertainty is not None:
+            d["uncertainty"] = round(float(self.uncertainty), 6)
+        if self.prob_mask:
+            d["prob_mask"] = self.prob_mask
         if self.instances:
             d["instances"] = [i.to_dict() for i in self.instances]
         return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Sample:
+        raw_unc = d.get("uncertainty")
         return cls(
             id=str(d["id"]),
             image=str(d["image"]),
@@ -162,6 +173,9 @@ class Sample:
             source=d.get("source"),
             instances=[InstanceRecord.from_dict(x) for x in d.get("instances", [])],
             split=normalize_split(d.get("split")),
+            exclude_from_training=bool(d.get("exclude_from_training", False)),
+            uncertainty=float(raw_unc) if raw_unc is not None else None,
+            prob_mask=d.get("prob_mask") or None,
         )
 
 

@@ -14,6 +14,7 @@ from .phenotyping_config import PhenotypingConfig
 from . import pipeline_stages
 from .pipeline_profile import get_timer, profiling_enabled, reset_timer
 from .skeleton_cache import clear_skeleton_cache
+from ..traits import compute_mask_skeleton_traits
 
 
 def _get_logger():
@@ -61,6 +62,12 @@ class PipelineResult:
     roots: List[Dict[str, Any]] = field(default_factory=list)
     original_image: Optional[np.ndarray] = None
     error: Optional[str] = None
+    analysis_mask: Optional[np.ndarray] = None
+    mm_per_pixel: Optional[float] = None
+    diameter_bins: Optional[Tuple[float, ...]] = None
+    global_traits: Optional[Dict[str, Any]] = None
+    global_traits_df: Any = None
+    diameter_histogram_df: Any = None
 
 
 def _imread_unicode(path: str, flags: int = None):
@@ -87,17 +94,17 @@ def _union_mask_from_seeds(
     log,
 ) -> Optional[np.ndarray]:
     import cv2
-    union = np.zeros_like(preprocessed_mask, dtype=np.uint8)
-    binary = (np.asarray(preprocessed_mask) > 0).astype(np.uint8)
-    num_labels, labels, _, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    binary = np.ascontiguousarray(preprocessed_mask > 0).view(np.uint8)
+    num_labels, labels = cv2.connectedComponents(binary, connectivity=8)
+    keep = np.zeros(num_labels, dtype=np.uint8)
     for row, col in selected_seeds:
         if not (0 <= row < labels.shape[0] and 0 <= col < labels.shape[1]):
             return None
         label_at = labels[row, col]
         if label_at == 0:
             return None
-        union[labels == label_at] = 255
-    return union
+        keep[label_at] = 255
+    return keep[labels]
 
 
 def _largest_component_mask(mask: np.ndarray) -> np.ndarray:
@@ -293,6 +300,12 @@ def run_one(
                 if roots_list
                 else (None, None)
             )
+            traits_res = compute_mask_skeleton_traits(
+                union_mask,
+                skel,
+                mm_per_pixel=pcfg.mm_per_pixel,
+                diameter_bins=pcfg.diameter_bins,
+            )
 
         if profiling_enabled():
             timer.log_summary(prefix=f"{mask_path} ")
@@ -323,6 +336,12 @@ def run_one(
             detail_df=detail_df,
             roots=roots_list,
             original_image=original_image,
+            analysis_mask=union_mask,
+            mm_per_pixel=traits_res.mm_per_pixel,
+            diameter_bins=traits_res.diameter_bins,
+            global_traits=traits_res.metrics,
+            global_traits_df=traits_res.metrics_df,
+            diameter_histogram_df=traits_res.diameter_histogram_df,
         )
     except Exception as e:
         import traceback
@@ -458,6 +477,19 @@ def apply_main_root_correction_with_stroke(
         apply_zscore=cfg.get("zscore", True),
     )
     main_path_first = new_roots[0]["main_path"] if new_roots else []
+    analysis_mask = getattr(result, "analysis_mask", None)
+    if analysis_mask is None:
+        analysis_mask = result.mask
+    mm_per_pixel = pcfg.mm_per_pixel if pcfg.mm_per_pixel is not None else getattr(result, "mm_per_pixel", None)
+    diameter_bins = pcfg.diameter_bins if pcfg.diameter_bins is not None else getattr(result, "diameter_bins", None)
+    traits_res = None
+    if analysis_mask is not None and result.skeleton is not None and np.asarray(result.skeleton).size:
+        traits_res = compute_mask_skeleton_traits(
+            analysis_mask,
+            result.skeleton,
+            mm_per_pixel=mm_per_pixel,
+            diameter_bins=diameter_bins,
+        )
     return PipelineResult(
         mask=result.mask,
         skeleton=result.skeleton,
@@ -473,4 +505,10 @@ def apply_main_root_correction_with_stroke(
         detail_df=detail_df,
         roots=new_roots,
         original_image=getattr(result, "original_image", None),
+        analysis_mask=analysis_mask,
+        mm_per_pixel=traits_res.mm_per_pixel if traits_res else mm_per_pixel,
+        diameter_bins=traits_res.diameter_bins if traits_res else diameter_bins,
+        global_traits=traits_res.metrics if traits_res else getattr(result, "global_traits", None),
+        global_traits_df=traits_res.metrics_df if traits_res else getattr(result, "global_traits_df", None),
+        diameter_histogram_df=traits_res.diameter_histogram_df if traits_res else getattr(result, "diameter_histogram_df", None),
     )

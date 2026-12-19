@@ -9,7 +9,6 @@ import math
 import cv2
 import networkx as nx
 import numpy as np
-from scipy import ndimage
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
@@ -35,13 +34,28 @@ def normalize_selections(points, mask):
     return result
 
 
+def _skeleton_tips(skel):
+    """Count neighbours only at skeleton pixels, omitting corner shortcuts."""
+    y, x = np.nonzero(skel)
+    padded = np.pad(skel, 1)
+    up, down = padded[y, x + 1], padded[y + 2, x + 1]
+    left, right = padded[y + 1, x], padded[y + 1, x + 2]
+    degree = up.astype(np.uint8) + down + left + right
+    degree += padded[y, x] & ~up & ~left
+    degree += padded[y, x + 2] & ~up & ~right
+    degree += padded[y + 2, x] & ~down & ~left
+    degree += padded[y + 2, x + 2] & ~down & ~right
+    tips = degree == 1
+    return sorted(zip(x[tips].tolist(), y[tips].tolist()))
+
+
 def prepare_selection(data, points, config, check_cancel=None):
     binary = np.asarray(data)
     if binary.ndim == 3:
         binary = np.max(binary[:, :, :3], axis=2)
-    binary = np.ascontiguousarray(binary > 0, dtype=np.uint8)
+    binary = np.ascontiguousarray(binary > 0).view(np.uint8)
     points = normalize_selections(points, binary)
-    original = binary.copy()
+    original = binary
     notes, bridges = [], 0
 
     def selected_labels(labels):
@@ -52,15 +66,17 @@ def prepare_selection(data, points, config, check_cancel=None):
     keep = stats[:, cv2.CC_STAT_AREA] >= max(2, config.min_component_area)
     keep[list(selected_labels(labels))] = True
     keep[0] = False
-    binary = np.ascontiguousarray(keep[labels], dtype=np.uint8)
-    for _ in range(max(0, count-2) if config.connect_gap_px else 0):
+    binary = keep[labels].view(np.uint8)
+    if not keep[1:].all():
+        labels[binary == 0] = 0
+    # Each successful pass joins at least two components. Labels stay
+    # current until a new bridge is actually drawn.
+    while config.connect_gap_px and count > 2:
         if check_cancel:
             check_cancel()
-        _, labels = cv2.connectedComponents(binary, connectivity=8)
         chosen = selected_labels(labels)
-        skel = skeletonize(binary.astype(bool))
-        adjacency = skeleton_adjacency(skel)
-        ends = sorted(p for p, neighbors in adjacency.items() if len(neighbors) == 1)
+        skel = skeletonize(binary.view(bool))
+        ends = _skeleton_tips(skel)
         if len(ends) < 2:
             break
         radii = cv2.distanceTransform(np.pad(binary, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
@@ -92,14 +108,21 @@ def prepare_selection(data, points, config, check_cancel=None):
             if missing_length > config.connect_gap_px:
                 continue
             candidates.append((gap, a, b, ca, cb))
+        del skel, radii
         used, added = set(), 0
         for _, a, b, ca, cb in sorted(candidates):
             if a in used or b in used:
                 continue
             # Never cross a third component while drawing a bridge.
-            line = np.zeros_like(binary)
-            cv2.line(line, ends[a], ends[b], 1, 1)
-            if set(np.unique(labels[line > 0])) - {0, ca, cb}:
+            ax, ay = ends[a]
+            bx, by = ends[b]
+            x, y = min(ax, bx), min(ay, by)
+            local = labels[y:max(ay, by) + 1, x:max(ax, bx) + 1]
+            line = np.zeros(local.shape, np.uint8)
+            cv2.line(line, (ax - x, ay - y), (bx - x, by - y), 1, 1)
+            crossed = local[line.view(bool)]
+            del local
+            if set(crossed) - {0, ca, cb}:
                 continue
             cv2.line(binary, ends[a], ends[b], 1, 1)
             used.update((a, b))
@@ -107,18 +130,21 @@ def prepare_selection(data, points, config, check_cancel=None):
         bridges += added
         if not added:
             break
-    _, labels = cv2.connectedComponents(binary, connectivity=8)
-    selected = np.isin(labels, list(selected_labels(labels)))
+        del labels
+        count, labels = cv2.connectedComponents(binary, connectivity=8)
+    chosen = np.zeros(count, bool)
+    chosen[list(selected_labels(labels))] = True
+    selected = chosen[labels]
+    del labels, binary
     # Fill only small enclosed holes; do not close gaps between neighbouring roots.
-    holes, count = ndimage.label(~selected)
-    sizes = np.bincount(holes.ravel())
-    small = sizes <= 16
+    _, holes, stats, _ = cv2.connectedComponentsWithStats((~selected).view(np.uint8), connectivity=4)
+    small = stats[:, cv2.CC_STAT_AREA] <= 16
     small[0] = False
     small[np.unique(np.concatenate((holes[0], holes[-1], holes[:, 0], holes[:, -1])))] = False
     selected |= small[holes]
-    synthetic = selected & ~original.astype(bool)
+    synthetic = selected & ~original.view(bool)
     notes.append(f'仅分析选中的根系；连接了 {bridges} 处短断口')
-    return selected.astype(np.uint8), synthetic, points, notes
+    return selected.view(np.uint8), synthetic, points, notes
 
 
 def prune_spurs(skeleton, limit):

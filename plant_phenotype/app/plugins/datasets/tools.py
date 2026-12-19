@@ -212,7 +212,7 @@ class AddImagesTool:
 class ImportPredictionsTool:
     spec = _spec(
         "datasets.import_predictions", "分割结果入库",
-        "把二值分割结果写回当前数据集（不覆盖人工标注）或另存为新数据集",
+        "把语义分割结果写回当前数据集或另存为新数据集",
         ["mask_dir", "target"],
     )
 
@@ -222,7 +222,8 @@ class ImportPredictionsTool:
             raise ValueError(f"分割结果目录不存在: {inputs.get('mask_dir')}")
         target = inputs.get("target")
         if target == "current":
-            store.load(str(inputs.get("dataset_id", ""))).binary_foreground_class()
+            if store.load(str(inputs.get("dataset_id", ""))).meta.task_type != "semantic":
+                raise ValueError("实例数据集不能写入语义掩码。")
         elif target == "new":
             if not str(inputs.get("name", "")).strip():
                 raise ValueError("新数据集名称不能为空")
@@ -233,18 +234,21 @@ class ImportPredictionsTool:
         store = _store(inputs)
         suffix = str(inputs.get("mask_suffix", "_mask"))
         info = str(inputs.get("info", ""))
+        prob_dir = inputs.get("prob_dir")
         if inputs["target"] == "current":
             ds = store.load(inputs["dataset_id"])
             report = importer.write_back_predictions(
-                ds, inputs["mask_dir"], suffix, info=info,
+                ds, inputs["mask_dir"], suffix, info=info, images=inputs.get("images"),
+                protect_annotated=bool(inputs.get("protect_annotated", False)),
+                prob_dir=prob_dir,
                 progress=_progress(reporter), cancel=cancel.is_cancelled,
             )
-            message = (f"已写回「{ds.name}」：预测 {report['written']} 张，"
-                       f"跳过人工标注 {report['skipped_annotated']} 张{_failed_summary(report)}")
+            message = f"已写回「{ds.name}」{report['written']} 张预测{_failed_summary(report)}"
         else:
             ds, report = importer.predictions_to_dataset(
                 store, [Path(p) for p in inputs.get("images", [])], inputs["mask_dir"], str(inputs["name"]),
                 suffix, provenance={"params": {"info": info}, **(inputs.get("provenance") or {})},
+                prob_dir=prob_dir,
                 progress=_progress(reporter), cancel=cancel.is_cancelled, splits=inputs.get("splits"),
             )
             message = f"已生成新数据集「{ds.name}」：预测 {report['written']} 张{_failed_summary(report)}"

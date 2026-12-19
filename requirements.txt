@@ -6,7 +6,6 @@ PyQt6>=6.4.0
 onnxruntime>=1.14.0
 
 # 根系表型与导出
-scikit-image
 networkx
 pandas
 openpyxl

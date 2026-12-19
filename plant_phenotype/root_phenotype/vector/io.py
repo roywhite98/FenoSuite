@@ -22,6 +22,18 @@ from .models import RootDocument, validate_document
 
 def root_color(root_id: str, document=None) -> str:
     """Stable, process-independent color; unrelated roots need not share an axis."""
+    if document is not None and document.is_crown_trace:
+        from ..crown_trace import CROWN_COLORS
+        root = document.root_by_id(root_id)
+        if root.is_lateral_fragment:
+            return '#ff984a'
+        if root.parent_attachment:
+            return '#60b5ff'
+        # Keep colors stable after deleting a path or reopening the document.
+        for index, rgb in enumerate(CROWN_COLORS, 1):
+            if root_id == f'crown-{index}':
+                return '#%02x%02x%02x' % rgb
+        return root_color(root_id)
     if document is not None:
         order = document.root_order(root_id)
         return '#f05a47' if order == 0 else ('#28b9ef' if order == 1 else ('#b688ff' if order is not None else '#a0a5ae'))
@@ -254,13 +266,19 @@ def _spreadsheet_safe(table):
     return table.apply(lambda column: column.map(safe))
 
 
-def export_tables(document: RootDocument, path) -> None:
-    """CSV exports the roots table; XLSX contains all four named tables."""
+def export_tables(document: RootDocument, path, *, include_global_traits: bool = False) -> None:
+    """CSV exports the roots table; XLSX contains the named tables (and optional global traits/diameter histogram)."""
     target = Path(path)
     suffix = target.suffix.lower()
     if suffix not in ('.csv', '.xlsx'):
         raise ValueError('表格导出仅支持 .csv 或 .xlsx')
-    tables = {key: _spreadsheet_safe(value) for key, value in measure_vectors(document).items()}
+    raw_tables = measure_vectors(document)
+    if include_global_traits and suffix == '.xlsx':
+        from ..traits import compute_vector_global_traits
+        traits_res = compute_vector_global_traits(document)
+        raw_tables['global_traits'] = traits_res.metrics_df
+        raw_tables['diameter_classes'] = traits_res.diameter_histogram_df
+    tables = {key: _spreadsheet_safe(value) for key, value in raw_tables.items()}
     if suffix == '.csv':
         _atomic(target, lambda temporary: tables['roots'].to_csv(temporary, index=False, encoding='utf-8-sig'))
     else:
@@ -278,7 +296,7 @@ def export_svg(document: RootDocument, path) -> None:
     svg = ET.Element('svg', {'xmlns': 'http://www.w3.org/2000/svg',
                             'viewBox': f'0 0 {width} {height}',
                             'width': str(width), 'height': str(height)})
-    ET.SubElement(svg, 'title').text = '根系表型 beta：矢量根系'
+    ET.SubElement(svg, 'title').text = '冠根识别' if document.is_crown_trace else '双子叶根系' if document.is_dicot_trace else '根系表型 beta：矢量根系'
     ET.SubElement(svg, 'metadata').text = json.dumps({
         'document_id': document.document_id, 'revision': document.revision,
         'schema_version': document.schema_version, 'coordinates': 'pixel; x=column,y=row',
@@ -286,7 +304,7 @@ def export_svg(document: RootDocument, path) -> None:
     }, ensure_ascii=False)
     ET.SubElement(svg, 'rect', {'width': '100%', 'height': '100%', 'fill': '#ffffff'})
     row_map = {row['root_id']: row for row in tables['roots'].to_dict('records')}
-    for root in document.roots:
+    for root in document.visible_roots():
         row = row_map[root.id]
         group = ET.SubElement(svg, 'g', {'data-root-id': root.id})
         ET.SubElement(group, 'title').text = (
@@ -295,9 +313,27 @@ def export_svg(document: RootDocument, path) -> None:
         attributes = {'points': ' '.join(f'{node.x:.6g},{node.y:.6g}' for node in root.nodes),
                       'fill': 'none', 'stroke': root_color(root.id, document), 'stroke-width': '1.5',
                       'stroke-linecap': 'round', 'stroke-linejoin': 'round'}
-        if root.review_state == 'pending':
+        lateral = (document.is_crown_trace or document.is_dicot_trace) and root.parent_attachment is not None
+        if lateral:
+            group.set("data-parent-id", root.parent_attachment.parent_root_id)
+            attributes["stroke-width"] = "1"
+        if root.review_state == 'pending' and (not document.is_crown_trace or lateral):
             attributes['stroke-dasharray'] = '4 2'
         ET.SubElement(group, 'polyline', attributes)
+        if document.is_crown_trace and not lateral:
+            tip = root.nodes[-1]
+            ET.SubElement(group, 'circle', {'cx': str(tip.x), 'cy': str(tip.y), 'r': '3',
+                                           'fill': attributes['stroke'], 'stroke': '#17202d'})
+    shared = sorted(document.shared_crown_edges())
+    if shared:
+        commands = ' '.join(f'M{x:g} {y:g} L{u:g} {v:g}' for (x, y), (u, v) in shared)
+        ET.SubElement(svg, 'path', {'d': commands, 'stroke': '#17202d', 'stroke-width': '3'})
+        ET.SubElement(svg, 'path', {'d': commands, 'stroke': '#ffffff', 'stroke-width': '1.5'})
+    if document.is_dicot_trace:
+        fragments = document.dicot.get("fragments",[])
+        if fragments:
+            ET.SubElement(svg, 'path', {'d':' '.join(f'M{a[0]} {a[1]} L{b[0]} {b[1]}' for a,b in fragments),
+                                         'stroke':'#929ba6','fill':'none'})
     for mark in document.base_marks:
         ET.SubElement(svg, 'circle', {'cx': str(mark.x), 'cy': str(mark.y), 'r': '3',
                                     'fill': '#ffffff', 'stroke': '#111111', 'stroke-width': '1.5'})

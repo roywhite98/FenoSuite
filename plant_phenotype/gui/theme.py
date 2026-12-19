@@ -9,6 +9,7 @@
     mdRole="text"     无边框按钮，左对齐加粗，用于折叠区标题
     mdRole="status"   底部状态提示文字
     mdRole="caption"  弱化的辅助说明文字
+    mdRole="sampleList"  单列样本表使用列表高亮
 """
 from __future__ import annotations
 
@@ -145,6 +146,22 @@ QMenu::separator {
     background: $outline_variant;
     margin: 4px 8px;
 }
+QMenu#datasetMenu {
+    background: $surface_container;
+    border-radius: $radius_container;
+    padding: 6px;
+    min-width: 168px;
+}
+QMenu#datasetMenu::item {
+    padding: 10px 20px 10px 16px;
+    border-radius: $radius_button;
+}
+QMenu#datasetMenu::item:disabled {
+    color: $outline;
+}
+QMenu#datasetMenu::icon {
+    left: 8px;
+}
 QStatusBar {
     background: $surface_container_low;
     color: $on_surface_variant;
@@ -169,6 +186,9 @@ QTabBar::tab {
     padding: 6px 18px;
     min-height: 30px;
     margin-right: 2px;
+}
+QTabBar#rootVectorResults::tab {
+    padding: 6px 8px;
 }
 QTabBar::tab:hover {
     background: $state_hover;
@@ -229,7 +249,8 @@ QPushButton:disabled {
     border-color: $outline_variant;
 }
 /* 主/次强调按钮跨页面保持同一尺寸基线 */
-QPushButton[mdRole="filled"], QPushButton[mdRole="tonal"] { min-width: 88px; }
+QPushButton[mdRole="filled"], QPushButton[mdRole="tonal"],
+#annotationTopBar > QPushButton { min-width: 88px; }
 QPushButton[mdRole="filled"] {
     background: $primary;
     color: $on_primary;
@@ -308,13 +329,37 @@ QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
     background: $surface_container;
     color: $outline;
 }
+/* 使用列表弹层。Fusion 默认的菜单代理会盖住输入框并跳过列表项样式。 */
+QComboBox { combobox-popup: 0; }
 QComboBox QAbstractItemView {
     background: $surface_container_low;
     color: $on_surface;
     border: 1px solid $outline_variant;
+    border-radius: $radius_button;
+    margin: 5px 0;
+    padding: 4px;
     selection-background-color: $primary_container;
     selection-color: $on_primary_container;
     outline: none;
+}
+QComboBox QAbstractItemView::item {
+    background: transparent;
+    color: $on_surface;
+    border-radius: $radius_field;
+    padding: 6px 7px;
+    margin: 1px 0;
+    min-height: 18px;
+}
+QComboBox QAbstractItemView::item:enabled:hover {
+    background: $state_hover;
+}
+QComboBox QAbstractItemView::item:enabled:selected {
+    background: $primary_container;
+    color: $on_primary_container;
+}
+QComboBox QAbstractItemView::item:disabled {
+    background: transparent;
+    color: $outline;
 }
 QCheckBox, QRadioButton { spacing: 6px; }
 
@@ -390,12 +435,14 @@ QScrollBar::add-line, QScrollBar::sub-line {
 QScrollBar::add-page, QScrollBar::sub-page { background: none; }
 
 /* ---------- 列表 / 树 / 表格 ---------- */
+/* Qt 分别绘制表头、视口和滚动条，给它们留出外框圆角的空间。 */
 QTreeView, QListView, QTableView, QTableWidget {
     background: $surface_container_lowest;
     alternate-background-color: $surface_container_low;
     color: $on_surface;
     border: 1px solid $outline_variant;
     border-radius: $radius_button;
+    padding: 4px;
     outline: none;
     gridline-color: $outline_variant;
 }
@@ -410,6 +457,17 @@ QTreeView::item:selected, QListView::item:selected, QTableView::item:selected {
     background: $primary_container;
     color: $on_primary_container;
 }
+/* 单列表格只保留单元格的圆角选区，避免底下再绘制矩形行选区。 */
+QTableView[mdRole="sampleList"] {
+    selection-background-color: transparent;
+}
+QListWidget::item, QTableView[mdRole="sampleList"]::item {
+    border-radius: $radius_container;
+    padding: 1px 8px;
+}
+QHeaderView {
+    background: transparent;
+}
 QHeaderView::section {
     background: $surface_container_high;
     color: $on_surface_variant;
@@ -418,9 +476,19 @@ QHeaderView::section {
     padding: 4px 8px;
     font-weight: 600;
 }
+QHeaderView::section:first, QHeaderView::section:only-one {
+    border-top-left-radius: $radius_field;
+}
+QHeaderView::section:horizontal:last, QHeaderView::section:horizontal:only-one {
+    border-top-right-radius: $radius_field;
+}
+QHeaderView::section:vertical:last, QHeaderView::section:vertical:only-one {
+    border-bottom-left-radius: $radius_field;
+}
 QTableCornerButton::section {
     background: $surface_container_high;
     border: none;
+    border-radius: $radius_field;
 }
 
 /* ---------- 语义化文字 ---------- */
@@ -444,7 +512,6 @@ QLabel[mdRole="caption"] {
     padding: 2px 6px;
     min-height: 20px;
 }
-/* 上下 padding 小于 3px 时 Qt 算出的弹出列表高度偏小，会出现滚动箭头 */
 [mdDensity="compact"] QComboBox {
     padding: 3px 6px;
     min-height: 18px;
@@ -468,6 +535,15 @@ QLabel[mdRole="caption"] {
     max-height: 26px;
     border-radius: 8px;
 }
+/* 文件操作行与根系表型顶栏对齐，工具选项行保持紧凑。 */
+#annotationTopBar > QComboBox {
+    padding: 2px 6px;
+    min-height: 20px;
+    max-height: 20px;
+}
+#annotationTopBar > QPushButton {
+    min-height: 24px;
+}
 #annotationTopBar QCheckBox, #rootPhenotypeTopBar QCheckBox {
     spacing: 4px;
     min-height: 0px;
@@ -489,11 +565,12 @@ QLabel[mdRole="caption"] {
 }
 
 /* ---------- 工具侧栏 ---------- */
-/* 统一高度，使两行文案的按钮与单行按钮等高 */
+/* 统一图标按钮高度，为第二排图标自带的名称留出空间 */
 #toolsSideBar QPushButton {
-    padding: 4px 6px;
+    padding: 2px 0;
     text-align: center;
     min-height: 40px;
+    max-height: 40px;
 }
 
 /* ---------- 根系表型参数侧栏（宽于标注图标栏） ---------- */
@@ -558,6 +635,12 @@ QPushButton[mdShape="square"],
     max-height: 26px;
     padding: 0px;
 }
+#annotationTopBar > QPushButton[mdShape="square"] {
+    min-width: 24px;
+    max-width: 24px;
+    min-height: 24px;
+    max-height: 24px;
+}
 
 /* ---------- 图像预览深色底 ---------- */
 QGraphicsView#previewCanvas,
@@ -574,17 +657,34 @@ QLabel#previewPlaceholder {
 """)
 
 
-# 勾选图形只能由 QSS 引用文件，无法内联绘制；按主色生成一次后缓存复用
+# QSS 通过文件引用图标，按图形和主题色生成一次后缓存复用。
+def _arrow_svg(angle: int = 0) -> str:
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+        f'<path transform="rotate({angle} 12 12)" '
+        'fill="{color}" d="M7.4 9 H16.6 a.85 .85 0 0 1 .6 1.45 L12.6 15.05 '
+        'a.85 .85 0 0 1 -1.2 0 L6.8 10.45 A.85 .85 0 0 1 7.4 9 Z"/></svg>'
+    )
+
+
 _INDICATOR_SVGS = {
     "check": (
+        "on_primary",
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18">'
         '<path d="M3.5 9.5 L7 13 L14.5 5.2" fill="none" stroke="{color}"'
         ' stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>'
     ),
     "dot": (
+        "on_primary",
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18">'
         '<circle cx="9" cy="9" r="4.2" fill="{color}"/></svg>'
     ),
+    "arrow": ("on_surface_variant", _arrow_svg()),
+    "arrow_up": ("on_surface_variant", _arrow_svg(180)),
+    "arrow_active": ("primary", _arrow_svg()),
+    "arrow_open": ("primary", _arrow_svg(180)),
+    "arrow_disabled": ("outline", _arrow_svg()),
+    "arrow_up_disabled": ("outline", _arrow_svg(180)),
 }
 
 _INDICATOR_TEMPLATE = Template("""
@@ -611,17 +711,76 @@ QCheckBox::indicator:checked:disabled, QRadioButton::indicator:checked:disabled 
     background: $outline_variant;
     border-color: $outline_variant;
 }
+
+/* 下拉图标与输入框共用背景，保留整个尾部的点击范围。 */
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 32px;
+    border: none;
+    background: transparent;
+}
+[mdDensity="compact"] QComboBox::drop-down { width: 28px; }
+QComboBox::down-arrow {
+    image: url("$icon_arrow");
+    width: 24px;
+    height: 24px;
+}
+QComboBox::down-arrow:focus, QComboBox::down-arrow:hover {
+    image: url("$icon_arrow_active");
+}
+QComboBox::down-arrow:on { image: url("$icon_arrow_open"); }
+QComboBox::down-arrow:disabled { image: url("$icon_arrow_disabled"); }
+
+/* 数值框沿用下拉箭头。由 Qt 按框高平分点击区域，兼容紧凑工具栏。 */
+QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {
+    subcontrol-origin: padding;
+    width: 28px;
+    border: none;
+    border-radius: $radius_field;
+    background: transparent;
+}
+QAbstractSpinBox::up-button { subcontrol-position: top right; }
+QAbstractSpinBox::down-button { subcontrol-position: bottom right; }
+QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover {
+    background: $state_hover;
+}
+QAbstractSpinBox::up-button:pressed, QAbstractSpinBox::down-button:pressed {
+    background: $state_pressed;
+}
+QAbstractSpinBox::up-button:off, QAbstractSpinBox::down-button:off,
+QAbstractSpinBox::up-button:disabled, QAbstractSpinBox::down-button:disabled {
+    background: transparent;
+}
+QAbstractSpinBox::up-arrow, QAbstractSpinBox::down-arrow {
+    width: 20px;
+    height: 20px;
+}
+QAbstractSpinBox::up-arrow { image: url("$icon_arrow_up"); }
+QAbstractSpinBox::down-arrow { image: url("$icon_arrow"); }
+QAbstractSpinBox::up-arrow:hover, QAbstractSpinBox::up-arrow:pressed {
+    image: url("$icon_arrow_open");
+}
+QAbstractSpinBox::down-arrow:hover, QAbstractSpinBox::down-arrow:pressed {
+    image: url("$icon_arrow_active");
+}
+QAbstractSpinBox::up-arrow:disabled, QAbstractSpinBox::up-arrow:off {
+    image: url("$icon_arrow_up_disabled");
+}
+QAbstractSpinBox::down-arrow:disabled, QAbstractSpinBox::down-arrow:off {
+    image: url("$icon_arrow_disabled");
+}
 """)
 
 
 def _indicator_icons(tokens: dict) -> dict | None:
-    """生成勾选/圆点图形文件，失败时返回 None（退回基础样式自绘）。"""
-    color = tokens["on_primary"]
+    """生成勾选、圆点和下拉图标，写入失败时沿用 Qt 内置控件。"""
     try:
         cache_dir = Path(tempfile.gettempdir()) / "plant_phenotype_theme"
         cache_dir.mkdir(parents=True, exist_ok=True)
         icons = {}
-        for name, svg in _INDICATOR_SVGS.items():
+        for name, (token, svg) in _INDICATOR_SVGS.items():
+            color = tokens[token]
             path = cache_dir / f"{name}_{color.lstrip('#')}.svg"
             if not path.is_file():
                 path.write_text(svg.format(color=color), encoding="utf-8")
@@ -720,12 +879,22 @@ def apply_app_theme(app) -> None:
     """在 QApplication 启动后调用：按系统深浅色套用 MD3 令牌。"""
     tokens = _DARK_TOKENS if _is_dark_mode(app) else _LIGHT_TOKENS
     try:
-        from PyQt6.QtWidgets import QStyleFactory
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QComboBox, QFrame, QProxyStyle, QStyleFactory
+
+        class _ThemeStyle(QProxyStyle):
+            def polish(self, obj):
+                # 弹层是独立窗口。窗口创建前启用透明背景，避免圆角和间距露出方形底色。
+                if (isinstance(obj, QFrame) and obj.windowType() == Qt.WindowType.Popup
+                        and isinstance(obj.parentWidget(), QComboBox)):
+                    obj.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+                    obj.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+                return super().polish(obj)
 
         # Fusion 是各平台表现一致的基础样式，保证 QSS 与 palette 生效范围可预期
         fusion = QStyleFactory.create("Fusion")
         if fusion is not None:
-            app.setStyle(fusion)
+            app.setStyle(_ThemeStyle(fusion))
     except Exception:
         pass
     try:

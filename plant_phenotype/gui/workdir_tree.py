@@ -96,7 +96,6 @@ class WorkdirTreePanel(QWidget):
             sm.selectionChanged.connect(self._on_selection_changed)
         self._tree.installEventFilter(self)
         layout.addWidget(self._tree, 1)
-        self.setMaximumWidth(280)
         self.setSizePolicy(self.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Expanding)
         self._restore_last_workdir()
 

@@ -11,8 +11,11 @@ import random
 import shutil
 import threading
 import uuid
+from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
@@ -25,6 +28,7 @@ from plant_phenotype.datasets.schema import (
     FORMAT_VERSION,
     IMAGES_DIR,
     MASKS_DIR,
+    PROBS_DIR,
     REPORTS_DIR,
     SAMPLES_FILE,
     SPLITS,
@@ -58,15 +62,31 @@ def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def _write_json_atomic(path: Path, data: Any) -> None:
+def _write_json_atomic(path: Path, data: Any, *, compact: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    options = {"separators": (",", ":")} if compact else {"indent": 2}
+    tmp.write_text(json.dumps(data, ensure_ascii=False, **options), encoding="utf-8")
     os.replace(tmp, path)
 
 
 def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _manifest_version(path: Path) -> tuple:
+    """updated_at 只有秒精度，使用文件身份、大小与时间戳识别连续保存和外部编辑。"""
+    stamps = []
+    for filename in (DATASET_FILE, SAMPLES_FILE):
+        try:
+            st = (path / filename).stat()
+        except FileNotFoundError:
+            if filename == DATASET_FILE:
+                raise DatasetError(f"数据集不存在: {path.name}") from None
+            stamps.append(None)
+        else:
+            stamps.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(stamps)
 
 
 class DatasetError(Exception):
@@ -119,6 +139,8 @@ class Dataset:
         self.path = Path(path)
         self.meta = meta
         self.samples = samples
+        # 保持旧版线性查找遇到重复 ID 时取第一条的行为。
+        self._samples_by_id = {s.id: s for s in reversed(samples)}
         self._next_seq = next_seq
         self._used_names: set[str] | None = None
         self._lock = _lock_for(self.path.parent)
@@ -155,6 +177,9 @@ class Dataset:
     def masks_dir_for(self, split: str | None) -> Path:
         return self.path / self._prefix(split) / MASKS_DIR
 
+    def probs_dir_for(self, split: str | None) -> Path:
+        return self.path / self._prefix(split) / PROBS_DIR
+
     def data_dirs(self) -> list[Path]:
         """所有可能存放样本文件的 images/masks 目录（含各划分子目录）。"""
         return [d for split in (None, *SPLITS) for d in (self.images_dir_for(split), self.masks_dir_for(split))]
@@ -177,7 +202,16 @@ class Dataset:
         return Path(path).resolve().relative_to(self.path.resolve()).as_posix()
 
     def sample(self, sample_id: str) -> Sample | None:
-        return next((s for s in self.samples if s.id == sample_id), None)
+        return self._samples_by_id.get(sample_id)
+
+    def _editable_copy(self) -> Dataset:
+        """缓存中的样本只有 instances 是可变字段，单独复制以隔离各编辑者。"""
+        samples = []
+        for s in self.samples:
+            item = Sample(**vars(s))
+            item.instances = [InstanceRecord(**vars(rec)) for rec in s.instances]
+            samples.append(item)
+        return Dataset(self.path, deepcopy(self.meta), samples, self._next_seq)
 
     def summary(self) -> DatasetSummary:
         return DatasetSummary(
@@ -203,6 +237,7 @@ class Dataset:
                     "next_seq": self._next_seq,
                     "samples": [s.to_dict() for s in self.samples],
                 },
+                compact=True,
             )
 
     def add_history(self, action: str, detail: str = "") -> None:
@@ -267,6 +302,9 @@ class Dataset:
     def mask_rel_for(self, sample: Sample) -> str:
         return f"{self._prefix(sample.split)}{MASKS_DIR}/{sample.stem}.png"
 
+    def prob_rel_for(self, sample: Sample) -> str:
+        return f"{self._prefix(sample.split)}{PROBS_DIR}/{sample.stem}.png"
+
     def _instance_dir_rel(self, sample: Sample) -> str:
         return f"{self._prefix(sample.split)}{MASKS_DIR}/{sample.stem}"
 
@@ -283,16 +321,24 @@ class Dataset:
             w, h = mask_io.read_image_size(dst)
         except Exception:
             w = h = None
+        return self.register_image(name, split, w, h, source if source is not None else str(src))
+
+    def register_image(self, name: str, split: str | None, width: int | None, height: int | None,
+                       source: str) -> Sample:
+        """登记已在目标 images/ 目录生成的文件，沿用数据集编号和相对路径。"""
         sample = Sample(
             id=self._new_sample_id(),
             image=f"{self._prefix(split)}{IMAGES_DIR}/{name}",
             status="unlabeled",
-            width=w,
-            height=h,
-            source=source if source is not None else str(src),
+            width=width,
+            height=height,
+            source=source,
             split=split,
         )
+        if self._used_names is not None:
+            self._used_names.add(sample.stem.lower())
         self.samples.append(sample)
+        self._samples_by_id.setdefault(sample.id, sample)
         return sample
 
     def remove_sample(self, sample: Sample, delete_files: bool = True) -> None:
@@ -302,11 +348,16 @@ class Dataset:
             if img.is_file():
                 img.unlink()
         self.samples = [s for s in self.samples if s.id != sample.id]
+        self._samples_by_id.pop(sample.id, None)
         self._used_names = None
 
     def clear_annotation(self, sample: Sample) -> None:
         if sample.mask:
             p = self.abs(sample.mask)
+            if p.is_file():
+                p.unlink()
+        if sample.prob_mask:
+            p = self.abs(sample.prob_mask)
             if p.is_file():
                 p.unlink()
         for inst in sample.instances:
@@ -317,8 +368,11 @@ class Dataset:
         if sample.instances and inst_dir.is_dir() and not any(inst_dir.iterdir()):
             inst_dir.rmdir()
         sample.mask = None
+        sample.prob_mask = None
+        sample.uncertainty = None
         sample.instances = []
         sample.status = "unlabeled"
+        sample.exclude_from_training = False
 
     def set_status(self, sample: Sample, status: str) -> None:
         if status not in ("unlabeled", "annotated", "predicted"):
@@ -330,18 +384,23 @@ class Dataset:
     # ---------- 数据划分 ----------
     @staticmethod
     def _rebased(rel: str, split: str | None) -> str:
-        """把 ``[<split>/]images|masks/...`` 换到目标划分下；其它位置的文件保持不动。"""
+        """把 ``[<split>/]images|masks|probs/...`` 换到目标划分下；其它位置的文件保持不动。"""
         parts = rel.split("/")
-        if len(parts) > 2 and parts[0] in SPLITS and parts[1] in (IMAGES_DIR, MASKS_DIR):
+        if len(parts) > 2 and parts[0] in SPLITS and parts[1] in (IMAGES_DIR, MASKS_DIR, PROBS_DIR):
             parts = parts[1:]
-        if parts[0] not in (IMAGES_DIR, MASKS_DIR):
+        if parts[0] not in (IMAGES_DIR, MASKS_DIR, PROBS_DIR):
             return rel
         return "/".join(([split] if split else []) + parts)
 
     def set_split(self, sample: Sample, split: str | None) -> bool:
         """把样本的原图与掩码移动到目标划分目录（None 为未划分）。返回是否有变化；调用方负责 save。"""
         split = normalize_split(split)
-        rels = [sample.image] + ([sample.mask] if sample.mask else []) + [r.mask for r in sample.instances]
+        rels = (
+            [sample.image]
+            + ([sample.mask] if sample.mask else [])
+            + ([sample.prob_mask] if sample.prob_mask else [])
+            + [r.mask for r in sample.instances]
+        )
         moves = []
         for rel in rels:
             new = self._rebased(rel, split)
@@ -366,6 +425,8 @@ class Dataset:
         sample.image = self._rebased(sample.image, split)
         if sample.mask:
             sample.mask = self._rebased(sample.mask, split)
+        if sample.prob_mask:
+            sample.prob_mask = self._rebased(sample.prob_mask, split)
         for rec in sample.instances:
             rec.mask = self._rebased(rec.mask, split)
         sample.split = split
@@ -442,6 +503,28 @@ class Dataset:
         mask_io.write_label_mask(self.abs(rel), index)
         sample.mask = rel
         sample.status = status
+        sample.exclude_from_training = False
+        if status == "annotated":
+            sample.uncertainty = None
+
+    def set_prediction_metadata(
+        self,
+        sample: Sample,
+        *,
+        uncertainty: float | None = None,
+        prob_src: str | Path | None = None,
+    ) -> None:
+        """记录预测不确定性与概率图（供主动学习排序和伪标签置信度过滤）。"""
+        if uncertainty is not None:
+            sample.uncertainty = float(uncertainty)
+        if prob_src is not None:
+            src = Path(prob_src)
+            if src.is_file():
+                rel = self.prob_rel_for(sample)
+                dst = self.abs(rel)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                sample.prob_mask = rel
 
     def set_instances(self, sample: Sample, items: Iterable[tuple[int, np.ndarray]], status: str = "annotated") -> None:
         """写入实例：items 为 (class_id, 二值掩码)。旧实例文件会被清除。"""
@@ -474,20 +557,48 @@ class Dataset:
             return mask_io.read_label_mask(p) if p.is_file() else None
         if sample.instances:
             out: np.ndarray | None = None
-            for rec, m in self.instance_masks(sample):
+            # Compose in order without retaining a full-size mask per instance.
+            for rec, m in self._iter_instance_masks(sample):
                 if out is None:
                     out = np.zeros(m.shape, dtype=np.int64)
                 out[m] = rec.class_id
             return out
         return None
 
-    def instance_masks(self, sample: Sample) -> list[tuple[InstanceRecord, np.ndarray]]:
-        out = []
+    def _iter_instance_masks(self, sample: Sample):
         for rec in sample.instances:
             p = self.abs(rec.mask)
             if p.is_file():
-                out.append((rec, mask_io.read_label_mask(p) > 0))
-        return out
+                yield rec, mask_io.read_label_mask(p) > 0
+
+    def instance_masks(self, sample: Sample) -> list[tuple[InstanceRecord, np.ndarray]]:
+        return list(self._iter_instance_masks(sample))
+
+    def save_semantic_annotation(self, sample_id: str, index: np.ndarray) -> Sample:
+        """保存逐像素的类别编号，保护实例、未知标签及尺寸异常的原掩码。"""
+        sample = self.sample(sample_id)
+        if sample is None:
+            raise DatasetError(f"样本不存在: {sample_id}")
+        if self.meta.task_type != "semantic" or sample.instances:
+            raise DatasetProtectedError("实例标注不能用语义掩码覆盖。")
+        if not self.meta.foreground_classes:
+            raise DatasetError("请先添加前景类别。")
+        width, height = mask_io.read_image_size(self.abs(sample.image))
+        allowed = self.meta.class_ids | {BACKGROUND_ID}
+
+        def validate(mask):
+            if mask.shape != (height, width) or mask.dtype.kind not in "ui":
+                raise DatasetProtectedError("需要与原图尺寸一致的整数类别编号图。")
+            extra = set(np.unique(mask).tolist()) - allowed
+            if extra:
+                raise DatasetProtectedError(f"掩码含未定义标签 {sorted(extra)}，请先校验数据集。")
+
+        validate(index)
+        if sample.mask and self.abs(sample.mask).is_file():
+            validate(mask_io.read_label_mask(self.abs(sample.mask)))
+        self.set_semantic_mask(sample, index)
+        self.save()
+        return sample
 
     def save_binary_annotation(self, sample_id: str, foreground: np.ndarray) -> Sample:
         """二值标注工具的保存入口：只对二值语义数据集写入前景类别编号。"""
@@ -647,15 +758,55 @@ class Dataset:
         self.add_history("delete_class", f"{class_id}={cls.name if cls else ''}")
 
 
+@dataclass
+class _Manifest:
+    version: tuple
+    dataset: Dataset
+
+    @cached_property
+    def by_image(self) -> dict[str, Sample]:
+        # 仅从文件夹打开切块时才需要路径索引。不同快照复用同一版本的索引。
+        return {os.path.normcase(s.image): s for s in reversed(self.dataset.samples)}
+
+
+class DatasetSnapshot:
+    """切图用的只读元数据快照。只复制选中的记录，掩码仍按需从磁盘读取。"""
+
+    def __init__(self, manifest: _Manifest) -> None:
+        self._manifest = manifest
+        dataset = manifest.dataset
+        self.meta = deepcopy(dataset.meta)
+        self.path = dataset.path
+        self.id = dataset.id
+        self.name = dataset.name
+
+    def sample(self, sample_id: str) -> Sample | None:
+        return deepcopy(self._manifest.dataset.sample(sample_id))
+
+    def sample_for_image(self, rel: str) -> Sample | None:
+        """按相对数据集目录的原图路径定位样本。"""
+        return deepcopy(self._manifest.by_image.get(os.path.normcase(rel)))
+
+    def abs(self, rel: str) -> Path:
+        return self._manifest.dataset.abs(rel)
+
+    def load_index_mask(self, sample: Sample) -> np.ndarray | None:
+        return self._manifest.dataset.load_index_mask(sample)
+
+    def instance_masks(self, sample: Sample) -> list[tuple[InstanceRecord, np.ndarray]]:
+        return self._manifest.dataset.instance_masks(sample)
+
+
 class DatasetStore:
     """``<root>/<dataset_id>/`` 形式的多数据集仓库。"""
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
-
-    @property
-    def _lock(self) -> threading.RLock:
-        return _lock_for(self.root)
+        self._lock = _lock_for(self.root)
+        # 不将这里的 Dataset 直接交给调用方。只有当前和上一个清单常驻，
+        # 避免扫描大量数据集时挤掉全部摘要，或保留所有样本。
+        self._manifests: OrderedDict[Path, _Manifest] = OrderedDict()
+        self._summaries: dict[Path, tuple[tuple, DatasetSummary]] = {}
 
     def dataset_path(self, dataset_id: str) -> Path:
         if not dataset_id or any(ch in dataset_id for ch in "/\\:") or dataset_id.startswith("."):
@@ -675,9 +826,24 @@ class DatasetStore:
 
     def list_summaries(self) -> list[DatasetSummary]:
         out = []
-        for did in self.list_ids():
+        ids = self.list_ids()
+        with self._lock:
+            existing = set(ids)
+            for path in list(self._summaries):
+                if path.name not in existing:
+                    del self._summaries[path]
+        for did in ids:
             try:
-                out.append(self.load(did).summary())
+                path = self.dataset_path(did)
+                with self._lock:
+                    version = _manifest_version(path)
+                    entry = self._summaries.get(path)
+                    if entry is None or entry[0] != version:
+                        summary = self._manifest(path, version).dataset.summary()
+                        self._summaries[path] = (version, summary)
+                    else:
+                        summary = entry[1]
+                out.append(deepcopy(summary))  # n_splits 由调用方持有
             except Exception:
                 continue
         return sorted(out, key=lambda s: s.name.lower())
@@ -691,18 +857,34 @@ class DatasetStore:
             if p.is_dir() and not p.name.startswith((".", "_")) and not (p / DATASET_FILE).is_file()
         )
 
-    def load(self, dataset_id: str) -> Dataset:
+    def _manifest(self, path: Path, version: tuple) -> _Manifest:
+        """调用方持有根目录锁，已发布的缓存对象永不就地修改。"""
+        entry = self._manifests.get(path)
+        if entry is not None and entry.version == version:
+            self._manifests.move_to_end(path)
+            return entry
+        dataset = self.load_from_path(path)
+        if _manifest_version(path) != version:
+            raise DatasetError(f"读取期间数据集发生变更: {path.name}")
+        entry = _Manifest(version, dataset)
+        self._manifests[path] = entry
+        self._manifests.move_to_end(path)
+        if len(self._manifests) > 2:
+            self._manifests.popitem(last=False)
+        return entry
+
+    def _read_manifest(self, dataset_id: str) -> _Manifest:
         path = self.dataset_path(dataset_id)
-        meta_path = path / DATASET_FILE
-        if not meta_path.is_file():
-            raise DatasetError(f"数据集不存在: {dataset_id}")
         with self._lock:
-            meta = DatasetMeta.from_dict(_read_json(meta_path))
-            samples_path = path / SAMPLES_FILE
-            raw = _read_json(samples_path) if samples_path.is_file() else {}
-        samples = [Sample.from_dict(d) for d in raw.get("samples", [])]
-        next_seq = int(raw.get("next_seq", len(samples) + 1))
-        return Dataset(path, meta, samples, next_seq)
+            return self._manifest(path, _manifest_version(path))
+
+    def snapshot(self, dataset_id: str) -> DatasetSnapshot:
+        """按 ID 查看样本用这个接口，无需为每次切图构造整个样本列表。"""
+        return DatasetSnapshot(self._read_manifest(dataset_id))
+
+    def load(self, dataset_id: str) -> Dataset:
+        """返回独立的可编辑数据集，不共享未保存的修改。"""
+        return self._read_manifest(dataset_id).dataset._editable_copy()
 
     def _new_id(self) -> str:
         while True:
@@ -781,3 +963,5 @@ class DatasetStore:
             raise DatasetError(f"数据集不存在: {dataset_id}")
         with self._lock:
             shutil.rmtree(path)
+            self._manifests.pop(path, None)
+            self._summaries.pop(path, None)

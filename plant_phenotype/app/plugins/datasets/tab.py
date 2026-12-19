@@ -7,11 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
 from plant_phenotype.gui.i18n import set_text, tr
 
-from PyQt6.QtCore import QEvent, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QPixmap
+from PyQt6.QtCore import QEvent, QItemSelectionModel, QSignalBlocker, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QIcon, QPalette, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -29,10 +28,12 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -55,22 +56,24 @@ from plant_phenotype.datasets import mask_io
 from plant_phenotype.datasets.convert import CONVERSIONS, EXPORT_ENCODINGS, EXPORT_LAYOUTS
 from plant_phenotype.datasets.schema import (
     BACKGROUND_ID,
+    Sample,
     SPLITS,
     STATUS_LABELS,
     TASK_TYPE_LABELS,
     UNSPLIT_LABEL,
     split_label,
 )
-from plant_phenotype.datasets.store import Dataset, DatasetError
+from plant_phenotype.datasets.store import Dataset, DatasetError, DatasetSummary
 from plant_phenotype.datasets.validation import ISSUE_LABELS
-from plant_phenotype.gui.dataset_panel import STATUS_COLORS
-from plant_phenotype.gui.segmentation_preview import PreviewCanvasView, numpy_rgb_to_qimage
+from plant_phenotype.gui.image_loading import ImageQueue
+from plant_phenotype.gui.names import NameLabel
+from plant_phenotype.gui.sample_model import SampleTableView
 from plant_phenotype.image_io import DEFAULT_IMAGE_EXTENSIONS
+from .preview import Preview, PreviewCanvas, PreviewReader
 
 _SAMPLE_FILTERS = (("all", "全部"), ("annotated", "已标注"), ("unlabeled", "未标注"),
                    ("predicted", "预测/候选"), ("issues", "有问题"))
 _SPLIT_FILTERS = (("all", "全部划分"), *((s, split_label(s)) for s in SPLITS), ("", UNSPLIT_LABEL))
-_SPLIT_COLORS = {"train": QColor(30, 110, 200), "val": QColor(190, 120, 0), "test": QColor(150, 60, 180)}
 
 
 def _open_in_explorer(path: Path) -> None:
@@ -88,6 +91,90 @@ def _ro_item(text: str) -> QTableWidgetItem:
     return item
 
 
+def _menu_icon(path: str, color: QColor) -> QIcon:
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24">'
+           f'<path d="{path}" fill="none" stroke="{color.name()}" stroke-width="2" '
+           'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    pixmap = QPixmap()
+    pixmap.loadFromData(svg.encode(), "SVG")
+    return QIcon(pixmap)
+
+
+class _DatasetMenu(QMenu):
+    def __init__(self, view):
+        super().__init__(view)
+        self.setObjectName("datasetMenu")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setToolTipsVisible(True)
+        self._callbacks = {}
+
+    def command(self, label, callback, icon, tip="", *, enabled=True, danger=False):
+        role = QPalette.ColorRole.BrightText if danger else QPalette.ColorRole.WindowText
+        action = self.addAction(_menu_icon(icon, self.palette().color(role)), tr(label))
+        action.setEnabled(enabled)
+        if tip:
+            action.setToolTip(tr(tip))
+        self._callbacks[action] = callback
+
+    def delete_command(self, label, callback):
+        self.addSeparator()
+        self.command(label, callback, "M4 6H20 M9 6V3H15V6 M6 6 7 21H17L18 6 M10 10V17 M14 10V17",
+                     danger=True)
+
+    def choose(self, pos):
+        action = self.exec(self.parentWidget().viewport().mapToGlobal(pos))
+        self.deleteLater()
+        return self._callbacks.get(action) if action and action.isEnabled() else None
+
+
+class _DatasetInfo(QGroupBox):
+    """Keep the directory height stable when the selection or counts change."""
+
+    def __init__(self):
+        super().__init__("数据集信息")
+        grid = QGridLayout(self)
+        grid.setVerticalSpacing(2)
+        grid.setHorizontalSpacing(8)
+        grid.setColumnStretch(1, 1)
+        self.task = NameLabel()
+        self.task.setProperty("mdRole", "caption")
+        grid.addWidget(self.task, 0, 0, 1, 2)
+        self.values = {}
+        for fields in (
+            ("图像数", "已标注", "已预测", "未标注", "前景类别"),
+            tuple(split_label(k) for k in (*SPLITS, "")),
+        ):
+            grid.setRowMinimumHeight(grid.rowCount(), 4)
+            for field in fields:
+                row = grid.rowCount()
+                caption = QLabel(field)
+                caption.setProperty("mdRole", "caption")
+                value = NameLabel()
+                value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                grid.addWidget(caption, row, 0)
+                grid.addWidget(value, row, 1)
+                self.values[field] = value
+
+    def set_summary(self, summary: DatasetSummary | None) -> None:
+        counts = {}
+        if summary is None:
+            self.setToolTip("")
+            self.task.setText("—")
+        else:
+            self.setToolTip(f"ID: {summary.id}\n{summary.path}")
+            self.task.setText(tr(TASK_TYPE_LABELS.get(summary.task_type, summary.task_type)))
+            counts = {
+                "图像数": summary.n_samples,
+                "已标注": summary.n_annotated,
+                "已预测": summary.n_predicted,
+                "未标注": summary.n_samples - summary.n_annotated - summary.n_predicted,
+                "前景类别": summary.n_classes,
+                **{split_label(k): summary.n_splits.get(k, 0) for k in (*SPLITS, "")},
+            }
+        for field, value in self.values.items():
+            value.setText(str(counts.get(field, "—")))
+
+
 class DatasetsTab(QWidget):
     def __init__(self, parent=None, platform_app=None) -> None:
         super().__init__(parent)
@@ -100,6 +187,10 @@ class DatasetsTab(QWidget):
         self._task_kind: str | None = None
         self._busy_widgets: list[QWidget] = []
         self._reload_pending = False
+        self._refresh_summaries = False
+        self._dataset_items: dict[str, QListWidgetItem] = {}
+        self._summary: DatasetSummary | None = None
+        self._marked_id: str | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -157,15 +248,17 @@ class DatasetsTab(QWidget):
         title.setToolTip(str(self._service.root))
         ly.addWidget(title)
         self._ds_list = QListWidget()
-        self._ds_list.currentItemChanged.connect(self._on_ds_selected)
+        self._ds_list.setUniformItemSizes(True)
+        self._ds_list.setWordWrap(False)
+        self._ds_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self._ds_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._ds_list.itemSelectionChanged.connect(self._on_ds_selected)
+        self._ds_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._ds_list.customContextMenuRequested.connect(self._dataset_context_menu)
         ly.addWidget(self._ds_list, 1)
         grid = QGridLayout()
         grid.addWidget(self._btn("新建", self._new_dataset), 0, 0)
         grid.addWidget(self._btn("导入", self._import_dataset, "复制原图与掩码至数据目录"), 0, 1)
-        grid.addWidget(self._btn("重命名", self._rename_dataset, "只改显示名称，数据集 ID 与文件关联不变"), 1, 0)
-        grid.addWidget(self._btn("复制", self._copy_dataset), 1, 1)
-        grid.addWidget(self._btn("删除", self._delete_dataset), 2, 0)
-        grid.addWidget(self._btn("打开目录", self._open_dataset_dir, busy=False), 2, 1)
         ly.addLayout(grid)
         self._legacy_label = QLabel("")
         self._legacy_label.setWordWrap(True)
@@ -173,6 +266,8 @@ class DatasetsTab(QWidget):
         ly.addWidget(self._legacy_label)
         self._legacy_btn = self._btn("导入旧数据目录", self._import_legacy)
         ly.addWidget(self._legacy_btn)
+        self._dataset_info = _DatasetInfo()
+        ly.addWidget(self._dataset_info)
         return w
 
     def _build_sample_column(self) -> QWidget:
@@ -196,8 +291,9 @@ class DatasetsTab(QWidget):
         self._search.textChanged.connect(self._fill_samples)
         row.addWidget(self._search, 1)
         ly.addLayout(row)
-        self._table = QTableWidget(0, 5)
-        self._table.setHorizontalHeaderLabels(("原图", "掩码", "划分", "状态", "尺寸"))
+        self._table = SampleTableView()
+        self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._table.customContextMenuRequested.connect(self._sample_context_menu)
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
@@ -207,24 +303,15 @@ class DatasetsTab(QWidget):
         self._fitting_name_col = False
         self._fit_pending = False
         self._table.viewport().installEventFilter(self)
-        self._table.verticalHeader().setVisible(False)
-        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._table.itemSelectionChanged.connect(self._on_sample_selected)
+        self._preview_row: int | None = None
+        self._table.selectionModel().selectionChanged.connect(self._sync_preview_row)
+        self._table.selectionModel().currentChanged.connect(self._sync_drag_preview)
         ly.addWidget(self._table, 1)
-        grid = QGridLayout()
-        grid.addWidget(self._btn("添加图像", self._add_images), 0, 0)
-        grid.addWidget(self._btn("指定掩码", self._assign_mask, "按当前映射导入掩码"), 0, 1)
-        grid.addWidget(self._btn("批量配对", self._pair_masks, "按命名规则把外部掩码目录配对到样本"), 0, 2)
-        grid.addWidget(self._btn("解除配对", self._unpair, "删除选中样本的掩码，原图保留"), 1, 0)
-        grid.addWidget(self._btn("标为已标注", lambda: self._set_status("annotated"),
-                                 "预测/候选结果复核后标为已标注，才会参与训练"), 1, 1)
-        grid.addWidget(self._btn("删除样本", self._delete_samples), 1, 2)
-        grid.addWidget(self._btn("设置划分", self._assign_split,
-                                 "把选中样本移到训练集 / 验证集 / 测试集，或移回未划分"), 2, 0)
-        grid.addWidget(self._btn("随机划分", self._random_split,
-                                 "按比例划分样本"), 2, 1)
-        ly.addLayout(grid)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self._btn("添加图像", self._add_images), 1)
+        buttons.addWidget(self._btn("批量配对", self._pair_masks, "按命名规则把外部掩码目录配对到样本"), 1)
+        buttons.addWidget(self._btn("随机划分", self._random_split, "按比例划分样本"), 1)
+        ly.addLayout(buttons)
         return w
 
     def eventFilter(self, obj, event) -> bool:
@@ -260,8 +347,11 @@ class DatasetsTab(QWidget):
         tabs = QTabWidget()
         tabs.addTab(self._build_preview_page(), "预览")
         tabs.addTab(self._build_labels_page(), "标签")
-        tabs.addTab(self._build_validation_page(), "校验")
-        tabs.addTab(self._build_convert_page(), "转换/导出")
+        # 数据集刷新和任务回调仍会访问这两个页面的控件。
+        validation = tabs.addTab(self._build_validation_page(), "校验")
+        conversion = tabs.addTab(self._build_convert_page(), "转换/导出")
+        tabs.setTabVisible(validation, False)
+        tabs.setTabVisible(conversion, False)
         self._right_tabs = tabs
         return tabs
 
@@ -271,26 +361,32 @@ class DatasetsTab(QWidget):
         row = QHBoxLayout()
         self._show_mask = QCheckBox("显示掩码")
         self._show_mask.setChecked(True)
-        self._show_mask.toggled.connect(self._refresh_preview)
+        self._show_mask.toggled.connect(self._preview_opacity)
         row.addWidget(self._show_mask)
         row.addWidget(QLabel("透明度:"))
         self._alpha = QSlider(Qt.Orientation.Horizontal)
         self._alpha.setRange(0, 100)
         self._alpha.setValue(50)
-        self._alpha.valueChanged.connect(self._refresh_preview)
+        self._alpha.valueChanged.connect(self._preview_opacity)
         row.addWidget(self._alpha, 1)
         ly.addLayout(row)
         self._legend = QLabel("")
         self._legend.setTextFormat(Qt.TextFormat.RichText)
         self._legend.setWordWrap(True)
+        self._legend.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         ly.addWidget(self._legend)
-        self._canvas = PreviewCanvasView()
+        self._canvas = PreviewCanvas()
+        self._canvas.detailRequested.connect(self._load_detail)
+        self._preview_reader = PreviewReader()
+        self._images = ImageQueue(self)
+        self._images.ready.connect(self._show_preview)
+        self._images.failed.connect(self._preview_failed)
         self._canvas.setMinimumSize(300, 240)
         ly.addWidget(self._canvas, 1)
-        self._preview_info = QLabel()
+        self._preview_info = NameLabel()
         self._preview_info.setProperty("mdRole", "caption")
         ly.addWidget(self._preview_info)
-        self._preview_cache: tuple[str, np.ndarray, np.ndarray | None] | None = None
+        self._preview_cache: Preview | None = None
         return w
 
     def _build_labels_page(self) -> QWidget:
@@ -313,6 +409,7 @@ class DatasetsTab(QWidget):
         ly.addLayout(grid)
         self._mapping_label = QLabel("")
         self._mapping_label.setWordWrap(True)
+        self._mapping_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._mapping_label.setProperty("mdRole", "caption")
         ly.addWidget(self._mapping_label)
         ly.addWidget(self._btn("编辑类别映射", self._edit_mapping,
@@ -396,31 +493,11 @@ class DatasetsTab(QWidget):
         return w
 
     # ======================= 数据集列表 =======================
-    def _dataset_label(self, s) -> str:
-        task = tr(TASK_TYPE_LABELS.get(s.task_type, s.task_type))
-        text = tr("{}\n{} · {} 张 · 已标注 {}", s.name, task, s.n_samples, s.n_annotated)
-        if s.has_splits:
-            text += "\n" + s.split_text(tr)
-        return ("★ " if s.id == self._service.current_id else "") + text
-
     def retranslate_data(self) -> None:
-        for row in range(self._ds_list.count()):
-            item = self._ds_list.item(row)
-            item.setText(self._dataset_label(item.data(Qt.ItemDataRole.UserRole + 1)))
+        self._table.model().retranslate()
+        self._dataset_info.set_summary(self._summary)
         if self._ds is None:
             return
-        samples = {s.id: s for s in self._ds.samples}
-        issues = self._issue_samples()
-        for row in range(self._table.rowCount()):
-            name = self._table.item(row, 0)
-            s = samples.get(name.data(Qt.ItemDataRole.UserRole))
-            if s is None:
-                continue
-            name.setToolTip(tr("{}\n来源: {}", s.id, s.source or ""))
-            if not s.mask and s.instances:
-                self._table.item(row, 1).setText(tr("{} 个实例", len(s.instances)))
-            self._table.item(row, 2).setToolTip(tr(split_label(s.split)))
-            self._table.item(row, 3).setText(self._status_text(s, issues))
         for row, issue in enumerate(self._issues):
             self._issue_table.item(row, 0).setText(tr("错误" if issue["severity"] == "error" else "警告"))
             self._issue_table.item(row, 1).setText(tr(ISSUE_LABELS.get(issue["kind"], issue["kind"])))
@@ -430,33 +507,60 @@ class DatasetsTab(QWidget):
             self._conv_kind.setItemText(i, tr(CONVERSIONS[self._conv_kind.itemData(i)]))
         self._update_mapping_label()
         if self._preview_cache is not None:
-            self._refresh_preview()
+            self._preview_caption(self._preview_cache)
 
-    @staticmethod
-    def _status_text(sample, issues) -> str:
-        return tr(STATUS_LABELS.get(sample.status, sample.status)) + (" ⚠" if sample.id in issues else "")
-
-    def _reload_dataset_list(self) -> None:
-        current = self._service.current_id
-        self._ds_list.blockSignals(True)
-        self._ds_list.clear()
-        for s in self._service.store.list_summaries():
-            item = QListWidgetItem(self._dataset_label(s))
-            item.setData(Qt.ItemDataRole.UserRole + 1, s)
-            item.setData(Qt.ItemDataRole.UserRole, s.id)
-            item.setToolTip(f"ID: {s.id}\n{s.path}")
-            if s.id == current:
-                f = QFont()
-                f.setBold(True)
-                item.setFont(f)
-            self._ds_list.addItem(item)
-            if s.id == current:
-                self._ds_list.setCurrentItem(item)
-        self._ds_list.blockSignals(False)
+    def _update_dataset_items(self) -> None:
+        summaries = self._service.store.list_summaries()
+        listing = self._ds_list
+        if list(self._dataset_items) != [s.id for s in summaries]:
+            # Only additions, removals or a change in sort order require new rows.
+            listing.clear()
+            self._dataset_items.clear()
+            for s in summaries:
+                item = QListWidgetItem(listing)
+                item.setData(Qt.ItemDataRole.UserRole, s.id)
+                self._dataset_items[s.id] = item
+        for s in summaries:
+            item = self._dataset_items[s.id]
+            if item.data(Qt.ItemDataRole.UserRole + 1) != s:
+                item.setData(Qt.ItemDataRole.UserRole + 1, s)
+                item.setText(" ".join(s.name.splitlines()))
         legacy = self._service.store.find_legacy_dirs()
         set_text(self._legacy_label, "待导入目录 {} 个" if legacy else "", len(legacy))
         self._legacy_label.setVisible(bool(legacy))
         self._legacy_btn.setVisible(bool(legacy))
+
+    def _reload_dataset_list(self, *, refresh_summaries: bool = True) -> None:
+        current = self._service.current_id
+        previous, self._marked_id = self._marked_id, current
+        listing = self._ds_list
+        with QSignalBlocker(listing):
+            refresh = refresh_summaries or (current is not None and current not in self._dataset_items)
+            keep_position = refresh and previous == current and bool(self._dataset_items)
+            if keep_position:
+                top = listing.itemAt(1, 1)
+                anchor = top.data(Qt.ItemDataRole.UserRole) if top else None
+                offset = listing.verticalScrollBar().value()
+            if refresh:
+                self._update_dataset_items()
+            # A click already positioned the selection. Rebuilding or selecting
+            # it again here can move a different row under the pressed mouse.
+            for did in {previous, current}:
+                item = self._dataset_items.get(did)
+                if item is not None:
+                    font = QFont(listing.font())
+                    font.setBold(did == current)
+                    item.setFont(font)
+            target = self._dataset_items.get(current)
+            if listing.currentItem() is not target or (target and not target.isSelected()):
+                listing.setCurrentItem(target)
+            if keep_position:
+                # Restore after setCurrentItem, which scrolls to the selection.
+                listing.doItemsLayout()
+                if anchor in self._dataset_items:
+                    listing.scrollToItem(self._dataset_items[anchor], QAbstractItemView.ScrollHint.PositionAtTop)
+                else:
+                    listing.verticalScrollBar().setValue(offset)
         self._load_current()
 
     def _load_current(self) -> None:
@@ -478,30 +582,44 @@ class DatasetsTab(QWidget):
         self._fill_classes()
         self._fill_conv_kinds()
         self._refresh_preview()
+        item = self._dataset_items.get(self._ds.id) if self._ds is not None else None
+        self._summary = item.data(Qt.ItemDataRole.UserRole + 1) if item is not None else None
+        if self._ds is not None and self._summary is None:
+            self._summary = self._ds.summary()
+        self._dataset_info.set_summary(self._summary)
+        if self._summary is not None:
+            summary = self._summary
+            self._app.statistics.publish("数据集", summary.name, {"数据集概况": [{
+                "样本数": summary.n_samples, "已标注": summary.n_annotated,
+                "已预测": summary.n_predicted, "类别数": summary.n_classes,
+                **{k or "未划分": v for k, v in summary.n_splits.items()},
+            }]})
 
-    def _on_ds_selected(self, item: QListWidgetItem | None, _prev) -> None:
-        if item is None:
+    def _on_ds_selected(self) -> None:
+        selected = self._ds_list.selectedItems()
+        if not selected:
             return
-        did = item.data(Qt.ItemDataRole.UserRole)
+        did = selected[0].data(Qt.ItemDataRole.UserRole)
         if did != self._service.current_id:
             self._service.set_current(did)
 
-    def _schedule_reload(self) -> None:
-        # 回调可能来自列表自身的选中信号，延迟重建以免在信号处理中清空列表
+    def _schedule_reload(self, *, refresh_summaries: bool = False) -> None:
+        self._refresh_summaries |= refresh_summaries
         if not self._reload_pending:
             self._reload_pending = True
             QTimer.singleShot(0, self._run_reload)
 
     def _run_reload(self) -> None:
         self._reload_pending = False
+        refresh, self._refresh_summaries = self._refresh_summaries, False
         if self._task_id is None:
-            self._reload_dataset_list()
+            self._reload_dataset_list(refresh_summaries=refresh)
 
     def _on_service_current(self, _did) -> None:
         self._schedule_reload()
 
     def _on_service_changed(self, _did) -> None:
-        self._schedule_reload()
+        self._schedule_reload(refresh_summaries=True)
 
     def _notify(self, did: str | None = None) -> None:
         self._service.notify_changed(did if did is not None else (self._ds.id if self._ds else None))
@@ -539,10 +657,29 @@ class DatasetsTab(QWidget):
         if ok and name:
             self._import_dataset(str(legacy[names.index(name)]))
 
-    def _rename_dataset(self) -> None:
-        ds = self._require_ds()
-        if ds is None:
+    def _dataset_context_menu(self, pos) -> None:
+        item = self._ds_list.itemAt(pos)
+        if item is None or self._task_id is not None:
             return
+        # Resolve the clicked ID again after the menu's nested event loop.
+        did = item.data(Qt.ItemDataRole.UserRole)
+        self._ds_list.setCurrentItem(item)
+        menu = _DatasetMenu(self._ds_list)
+        menu.command("重命名", self._rename_dataset, "M4 16 16 4 20 8 8 20H4Z M13 7 17 11")
+        menu.command("复制", self._copy_dataset, "M8 8H20V21H8Z M15 4H4V17")
+        menu.command("打开目录", self._open_dataset_dir, "M3 19V5H10L12 8H21V19Z M3 11H21")
+        menu.delete_command("删除", self._delete_dataset)
+        callback = menu.choose(pos)
+        if callback is None or self._task_id is not None or self._service.current_id != did:
+            return
+        try:
+            ds = self._service.store.load(did)
+        except (DatasetError, OSError) as exc:
+            QMessageBox.warning(self, tr("数据集"), tr("加载数据集失败: {}", exc))
+            return
+        callback(ds)
+
+    def _rename_dataset(self, ds: Dataset) -> None:
         name, ok = QInputDialog.getText(self, tr("重命名数据集"), tr("新名称:"), text=ds.name)
         if not ok or not name.strip() or name.strip() == ds.name:
             return
@@ -553,10 +690,7 @@ class DatasetsTab(QWidget):
             return
         self._notify(ds.id)
 
-    def _copy_dataset(self) -> None:
-        ds = self._require_ds()
-        if ds is None:
-            return
+    def _copy_dataset(self, ds: Dataset) -> None:
         name, ok = QInputDialog.getText(self, tr("复制数据集"), tr("副本名称:"), text=tr("{} 副本", ds.name))
         if not ok or not name.strip():
             return
@@ -571,10 +705,7 @@ class DatasetsTab(QWidget):
         self._service.set_current(cp.id)
         self._notify(cp.id)
 
-    def _delete_dataset(self) -> None:
-        ds = self._require_ds()
-        if ds is None:
-            return
+    def _delete_dataset(self, ds: Dataset) -> None:
         reply = QMessageBox.question(
             self, tr("删除数据集"),
             tr("确定删除数据集「{}」吗？\n将从磁盘删除 {} 个样本的原图、掩码与报告，无法恢复。\n{}", ds.name, len(ds.samples), ds.path),
@@ -590,85 +721,107 @@ class DatasetsTab(QWidget):
         self._service.set_current(None)
         self._notify(None)
 
-    def _open_dataset_dir(self) -> None:
-        path = self._ds.path if self._ds else self._service.root
-        path.mkdir(parents=True, exist_ok=True)
-        _open_in_explorer(path)
+    def _open_dataset_dir(self, ds: Dataset) -> None:
+        _open_in_explorer(ds.path)
 
     # ======================= 样本 =======================
     def _issue_samples(self) -> set[str]:
         return {i["sample_id"] for i in self._issues if i.get("sample_id")}
 
     def _fill_samples(self) -> None:
-        self._table.blockSignals(True)
-        self._table.setRowCount(0)
-        ds = self._ds
-        if ds is not None:
-            key = self._sample_filter.currentData()
-            split_key = self._split_filter.currentData()
-            text = self._search.text().strip().lower()
-            issues = self._issue_samples()
-            rows = []
-            for s in ds.samples:
-                if text and text not in s.image_name.lower():
-                    continue
-                if split_key != "all" and (s.split or "") != split_key:
-                    continue
-                if key == "annotated" and not (s.has_annotation and s.status == "annotated"):
-                    continue
-                if key == "unlabeled" and s.has_annotation:
-                    continue
-                if key == "predicted" and s.status != "predicted":
-                    continue
-                if key == "issues" and s.id not in issues:
-                    continue
-                rows.append(s)
-            self._table.setRowCount(len(rows))
-            for r, s in enumerate(rows):
-                name = _ro_item(s.image_name)
-                name.setData(Qt.ItemDataRole.UserRole, s.id)
-                name.setToolTip(tr("{}\n来源: {}", s.id, s.source or ''))
-                self._table.setItem(r, 0, name)
-                mask_text = s.mask.rsplit("/", 1)[-1] if s.mask else (tr("{} 个实例", len(s.instances)) if s.instances else "—")
-                self._table.setItem(r, 1, _ro_item(mask_text))
-                sp = _ro_item(s.split or "—")
-                sp.setToolTip(tr(split_label(s.split)))
-                if s.split:
-                    sp.setForeground(_SPLIT_COLORS[s.split])
-                self._table.setItem(r, 2, sp)
-                st = _ro_item(self._status_text(s, issues))
-                st.setForeground(STATUS_COLORS.get(s.status, QColor(0, 0, 0)))
-                self._table.setItem(r, 3, st)
-                self._table.setItem(r, 4, _ro_item(f"{s.width}×{s.height}" if s.width else ""))
-        self._table.blockSignals(False)
+        self._table.model().refresh(
+            self._ds, self._sample_filter.currentData(), split=self._split_filter.currentData(),
+            search=self._search.text().strip().lower(), issues=self._issue_samples(),
+        )
+        # Qt does not send selectionChanged on model reset.
+        if self._preview_row is not None and not self._table.selectionModel().hasSelection():
+            self._sync_preview_row()
 
-    def _selected_samples(self):
-        if self._ds is None:
-            return []
-        ids = []
-        for r in sorted({i.row() for i in self._table.selectedIndexes()}):
-            item = self._table.item(r, 0)
-            if item is not None:
-                ids.append(item.data(Qt.ItemDataRole.UserRole))
-        return [s for s in (self._ds.sample(i) for i in ids) if s is not None]
+    def _samples_in_ranges(self, ranges):
+        # Work from row ranges, without building a QModelIndex for every cell.
+        model = self._table.model()
+        for group in ranges:
+            for row in range(group.top(), group.bottom() + 1):
+                yield model.sample_at(row)
+
+    def _selected_samples(self) -> list[Sample]:
+        ranges = sorted(self._table.selectionModel().selection(), key=lambda r: r.top())
+        return list(self._samples_in_ranges(ranges))
+
+    def _sample_context_menu(self, pos) -> None:
+        ds = self._ds
+        index = self._table.indexAt(pos)
+        if ds is None or self._task_id is not None or not index.isValid():
+            return
+        selection = self._table.selectionModel()
+        if not selection.isSelected(index):
+            flags = QItemSelectionModel.SelectionFlag
+            selection.setCurrentIndex(index, flags.ClearAndSelect | flags.Rows)
+        ranges = selection.selection()
+        single = len(ranges) == 1 and ranges[0].height() == 1
+        has_mask = any(s.has_annotation for s in self._samples_in_ranges(ranges))
+        can_mark = has_mask and any(s.has_annotation and s.status != "annotated"
+                                    for s in self._samples_in_ranges(ranges))
+
+        menu = _DatasetMenu(self._table)
+        menu.command("指定掩码", self._assign_mask,
+                     "M3 4H15V16H3Z M4 13L8 9L11 12L14 9 M18 13V21 M14 17H22",
+                     "按当前映射导入掩码", enabled=single and ds.meta.task_type == "semantic")
+        menu.command("解除配对", self._unpair,
+                     "M9 7H7A5 5 0 0 0 7 17H9 M15 7H17A5 5 0 0 1 17 17H15 M7 12H10 M14 12H17 M4 3L20 21",
+                     "删除选中样本的掩码，原图保留", enabled=has_mask)
+        menu.addSeparator()
+        menu.command("标为已标注", lambda: self._set_status("annotated"), "M4 12L10 18L20 6",
+                     "预测/候选结果复核后标为已标注，才会参与训练", enabled=can_mark)
+        menu.command("设置划分", self._assign_split,
+                     "M3 12H9L15 6H21 M17 2L21 6L17 10 M9 12L15 18H21 M17 14L21 18L17 22",
+                     "把选中样本移到训练集 / 验证集 / 测试集，或移回未划分")
+        menu.delete_command("删除样本", self._delete_samples)
+        callback = menu.choose(pos)
+        # A queued refresh or a filter change can replace the rows while the menu is open.
+        if (callback is not None and self._task_id is None and not self._reload_pending
+                and self._ds is ds and self._service.current_id == ds.id and selection.selection() == ranges):
+            callback()
+
+    def _sync_drag_preview(self, current, _previous) -> None:
+        # Dragging a range can move the current index after selectionChanged.
+        if (QApplication.mouseButtons() & Qt.MouseButton.LeftButton
+                and self._table.selectionModel().isSelected(current)):
+            self._sync_preview_row()
+
+    def _sync_preview_row(self) -> None:
+        # Ctrl+arrows can move the cursor without changing the selection.
+        # Keep the requested row stable until the next selection change.
+        selection = self._table.selectionModel()
+        current = selection.currentIndex()
+        if selection.isSelected(current):
+            row = current.row()
+        else:
+            row = min((r.top() for r in selection.selection()), default=None)
+        if self._preview_row != row:
+            self._preview_row = row
+            self._on_sample_selected()
+
+    def _preview_sample(self, delta: int = 0) -> Sample | None:
+        if self._preview_row is None:
+            return None
+        return self._table.model().sample_at(self._preview_row + delta)
 
     def _select_sample(self, sample_id: str) -> None:
-        for r in range(self._table.rowCount()):
-            if self._table.item(r, 0).data(Qt.ItemDataRole.UserRole) == sample_id:
-                self._table.selectRow(r)
-                self._table.scrollToItem(self._table.item(r, 0))
-                return
-        self._sample_filter.setCurrentIndex(0)
-        self._split_filter.setCurrentIndex(0)
-        self._search.clear()
-        for r in range(self._table.rowCount()):
-            if self._table.item(r, 0).data(Qt.ItemDataRole.UserRole) == sample_id:
-                self._table.selectRow(r)
-                self._table.scrollToItem(self._table.item(r, 0))
-                return
+        model = self._table.model()
+        row = model.row_for(sample_id)
+        if row is None:
+            with QSignalBlocker(self._sample_filter), QSignalBlocker(self._split_filter), QSignalBlocker(self._search):
+                self._sample_filter.setCurrentIndex(0)
+                self._split_filter.setCurrentIndex(0)
+                self._search.clear()
+            self._fill_samples()
+            row = model.row_for(sample_id)
+        if row is not None:
+            self._table.selectRow(row)
+            self._table.scrollTo(model.index(row, 0))
 
     def _on_sample_selected(self) -> None:
-        self._preview_cache = None
         self._refresh_preview()
 
     def _add_images(self) -> None:
@@ -819,40 +972,54 @@ class DatasetsTab(QWidget):
 
     # ======================= 预览 =======================
     def _refresh_preview(self) -> None:
-        ds = self._ds
-        samples = self._selected_samples()
+        self._images.cancel()
+        self._preview_cache = None
+        self._canvas.clear()
         self._legend.setText(self._legend_html())
-        if ds is None or not samples:
-            self._canvas.clear()
+        sample = self._preview_sample()
+        if self._ds is None or sample is None:
             self._preview_info.clear()
             return
-        s = samples[0]
-        fit = False
-        try:
-            if self._preview_cache is None or self._preview_cache[0] != s.id:
-                rgb = mask_io.load_rgb(ds.abs(s.image))
-                index = ds.load_index_mask(s)
-                self._preview_cache = (s.id, rgb, index)
-                fit = True
-            _, rgb, index = self._preview_cache
-        except Exception as e:
-            set_text(self._preview_info, "无法加载: {}", e)
+        set_text(self._preview_info, "正在加载图像…")
+        self._images.request(self._preview_reader.read, self._ds, sample)
+
+    def _load_detail(self, region):
+        sample = self._preview_sample()
+        if self._preview_cache and sample and self._preview_cache.sample_id == sample.id:
+            self._images.request(self._preview_reader.read, self._ds, sample, region)
+
+    def _preview_failed(self, error):
+        set_text(self._preview_info, "无法加载: {}", error)
+
+    def _preview_opacity(self):
+        self._canvas.set_mask_opacity(self._alpha.value() / 100 if self._show_mask.isChecked() else 0)
+
+    def _show_preview(self, frame):
+        sample = self._preview_sample()
+        if sample is None or sample.id != frame.sample_id:
             return
-        info = f"{s.image_name}　{tr(STATUS_LABELS.get(s.status, s.status))}"
-        display = rgb
-        if index is not None:
-            if index.shape[:2] != rgb.shape[:2]:
-                info += tr("　⚠ 尺寸不符 · 原图 {}×{} · 掩码 {}×{}", rgb.shape[1], rgb.shape[0], index.shape[1], index.shape[0])
-            elif self._show_mask.isChecked():
-                display = mask_io.overlay(rgb, index, ds.meta.classes, self._alpha.value() / 100.0)
-            vals = sorted(set(np.unique(index).tolist()))
-            unknown = [v for v in vals if v not in ds.meta.class_ids]
-            info += tr("　标签值 {}", vals[:12]) + (tr("　⚠ 未定义 {}", unknown[:8]) if unknown else "")
-        else:
+        self._canvas.show_frame(frame)
+        self._preview_opacity()
+        if frame.region is None:
+            self._preview_cache = frame
+            self._preview_caption(frame)
+            neighbours = (self._preview_sample(1), self._preview_sample(-1))
+            paths = [self._ds.abs(s.image) for s in neighbours if s is not None]
+            self._images.prefetch(self._preview_reader.pixels, paths)
+
+    def _preview_caption(self, frame):
+        sample = self._preview_sample()
+        if sample is None:
+            return
+        self._legend.setText(self._legend_html())
+        info = f"{sample.image_name}　{tr(STATUS_LABELS.get(sample.status, sample.status))}"
+        if frame.mask_size is None:
             info += tr("　无掩码")
-        self._canvas.set_pixmap(QPixmap.fromImage(numpy_rgb_to_qimage(display)))
-        if fit:
-            self._canvas.fitInView(self._canvas.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        else:
+            if frame.mask_size != frame.size:
+                info += tr("　⚠ 尺寸不符 · 原图 {}×{} · 掩码 {}×{}", *frame.size, *frame.mask_size)
+            unknown = [v for v in frame.labels if v not in self._ds.meta.class_ids]
+            info += tr("　标签值 {}", frame.labels[:12]) + (tr("　⚠ 未定义 {}", unknown[:8]) if unknown else "")
         self._preview_info.setText(info)
 
     def _legend_html(self) -> str:
@@ -967,6 +1134,12 @@ class DatasetsTab(QWidget):
         finally:
             dlg.close()
         self._fill_classes()
+        classes = {c.id: c.name for c in self._ds.meta.classes}
+        self._app.statistics.publish("数据集", self._ds.name, {"类别用量": [
+            {"ID": key, "类别": classes.get(key, ""), "样本数": self._usage.get(key, {}).get("samples", 0),
+             "像素数": self._usage.get(key, {}).get("pixels", 0)}
+            for key in sorted(classes.keys() | self._usage.keys())
+        ]})
         return True
 
     def _merge_classes(self) -> None:
@@ -1209,5 +1382,6 @@ class DatasetsTab(QWidget):
         return "\n".join(lines)
 
     def wait_workers(self) -> None:
+        self._images.wait()
         if self._task_id is not None and self._app.tasks is not None:
             self._app.tasks.wait_task(self._task_id)

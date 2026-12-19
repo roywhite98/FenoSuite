@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from plant_phenotype.app.data_context import KEY_VECTOR_DOCUMENT
 from plant_phenotype.root_phenotype.facade import get_facade
 
 
@@ -17,16 +18,20 @@ class RootVectorController(QObject):
     statusChanged = pyqtSignal(str)
     errorOccurred = pyqtSignal(str)
     historyChanged = pyqtSignal(bool, bool)
+    rootPreviewReady = pyqtSignal(object, str)
+    rootDrawn = pyqtSignal(str)
 
-    def __init__(self, app, parent=None, facade=None):
+    def __init__(self, app, parent=None, facade=None, *, document_key=KEY_VECTOR_DOCUMENT):
         super().__init__(parent)
         self.app = app
+        self._document_key = document_key
         self.facade = facade or get_facade()
         self.document = None
         self._undo = []
         self._redo = []
         self._clock = 0
         self._request = None
+        self.drawing = None
         self._task_id = None
         self._source_input = None
         if app.tasks is not None:
@@ -40,9 +45,11 @@ class RootVectorController(QObject):
         task = self._task_id
         self._task_id = None
         self._request = None
+        self.drawing = None
         self._source_input = None
         if task is not None and self.app.tasks is not None:
             self.app.tasks.cancel(task)
+            self.statusChanged.emit("已取消")
         self.busyChanged.emit(False)
 
     def reset(self):
@@ -60,8 +67,8 @@ class RootVectorController(QObject):
         self._redo.clear()
         self._commit(deepcopy(document), remember=False)
 
-    def _commit(self, document, remember=True):
-        if remember and self.document is not None:
+    def _commit(self, document, remember=True, *, remember_empty=False):
+        if remember and (self.document is not None or remember_empty):
             self._undo.append(deepcopy(self.document))
             self._undo = self._undo[-50:]
         self._redo.clear()
@@ -91,19 +98,20 @@ class RootVectorController(QObject):
         self._restore(self._redo, self._undo)
 
     def _restore(self, source, target):
-        if not source or self.document is None:
+        if not source:
             return
         self.cancel()
         target.append(deepcopy(self.document))
         restored = source.pop()
         self._clock += 1
-        restored.revision = self._clock
+        if restored is not None:
+            restored.revision = self._clock
         self.document = restored
         self._publish()
         self.historyChanged.emit(bool(self._undo), bool(self._redo))
 
     def _publish(self):
-        self.app.context.set_vector_document(self.document)
+        self.app.context.set(self._document_key, self.document)
         self.documentChanged.emit(self.document)
 
     @staticmethod
@@ -130,6 +138,36 @@ class RootVectorController(QObject):
             "selection_points": deepcopy(selection_points),
         }, document_id)
 
+    def trace_crowns(self, mask_path, original_image_path=None, *, base=None, mm_per_pixel=None,
+                     preprocess=None):
+        document_id = self.document.document_id if self.document is not None else uuid4().hex
+        inputs = {"mask_path": str(mask_path), "config": {**(preprocess or {}), "mm_per_pixel": mm_per_pixel}}
+        if original_image_path:
+            inputs["original_image_path"] = str(original_image_path)
+        if base is not None:
+            inputs["base"] = list(base)
+        return self._start("root.vector.crown", inputs, document_id)
+
+    def analyze_crown_laterals(self, min_length):
+        if self.busy or not self.document or not self.document.is_crown_trace:
+            return
+        return self._start("root.vector.crown_laterals", {
+            "document": deepcopy(self.document), "min_length": min_length,
+        }, self.document.document_id)
+
+    def draw_root(self, mask_path, points, *, dicot, config, original_image_path=None,
+                  preview=False, preview_fingerprint=None, guide_points=()):
+        doc = self.document
+        inputs = dict(mask_path=str(mask_path), original_image_path=original_image_path,
+                      points=list(points), previous=doc.clone() if doc else None,
+                      config=config, preview=preview, guided=preview_fingerprint is not None,
+                      guide_points=list(guide_points))
+        return self._start(
+            "root.vector.draw_primary" if dicot else "root.vector.draw_crown",
+            inputs, doc.document_id if doc else uuid4().hex,
+            drawing="preview" if preview else "commit", preview_fingerprint=preview_fingerprint,
+        )
+
     def resolve(self, junction_id, alternative_id):
         if self.document is None:
             return
@@ -140,7 +178,7 @@ class RootVectorController(QObject):
             "document": deepcopy(self.document), "decisions": {junction_id: alternative_id},
         }, self.document.document_id)
 
-    def _start(self, tool_id, inputs, document_id):
+    def _start(self, tool_id, inputs, document_id, *, drawing=None, preview_fingerprint=None):
         if self.app.tasks is None:
             self.errorOccurred.emit("任务运行器尚未就绪")
             return None
@@ -155,11 +193,18 @@ class RootVectorController(QObject):
             "revision": self.document.revision if self.document is not None else self._clock,
             "source_fingerprint": self._source_signature(source_input),
         }
+        if preview_fingerprint is not None and preview_fingerprint != request["source_fingerprint"]:
+            self.statusChanged.emit("掩码或参数已变化，请重新点选。")
+            return None
         self._source_input = deepcopy(source_input)
         self._request = request
+        self.drawing = drawing
         inputs.update(request)
         self.busyChanged.emit(True)
-        self.statusChanged.emit("正在解析…")
+        if drawing:
+            self.statusChanged.emit("正在追踪整条根…" if drawing == "preview" else "正在生成根轴…")
+        else:
+            self.statusChanged.emit("正在定位茎基并追踪冠根…" if tool_id == "root.vector.crown" else "正在解析…")
         try:
             self._task_id = self.app.tasks.run_tool(tool_id, inputs)
         except Exception as exc:
@@ -170,17 +215,21 @@ class RootVectorController(QObject):
     def _task_changed(self, state):
         if state.id != self._task_id or self._request is None:
             return
-        self.statusChanged.emit(state.message)
+        if not self.drawing:
+            self.statusChanged.emit(state.message)
         if state.status not in ("success", "failed", "cancelled"):
             return
         request = self._request
+        drawing, self.drawing = self.drawing, None
         source_input = self._source_input
         self._task_id = None
         self._request = None
         self._source_input = None
         self.busyChanged.emit(False)
         if state.status == "failed":
-            self.errorOccurred.emit(state.error or state.message or "解析失败")
+            # A hint near a junction can be corrected with the very next click.
+            signal = self.statusChanged if drawing == "preview" else self.errorOccurred
+            signal.emit(state.error or state.message or "解析失败")
             return
         if state.status != "success" or state.result is None:
             return
@@ -196,8 +245,17 @@ class RootVectorController(QObject):
         ):
             self.statusChanged.emit("文档已有更新，已忽略旧分析结果")
             return
+        if drawing == "preview":
+            path = next((a.data for a in state.result.artifacts if a.id == "root_preview"), None)
+            if path:
+                self.rootPreviewReady.emit(path, request["source_fingerprint"])
+            else:
+                self.statusChanged.emit("无法确定完整根路径，请在分叉附近补点或改用手绘。")
+            return
         doc = next((a.data for a in state.result.artifacts if a.id == "vector_document"), None)
         if doc is None or doc.document_id != request["document_id"]:
             self.errorOccurred.emit("任务未返回匹配的矢量文档")
             return
-        self._commit(doc)
+        self._commit(doc, remember_empty=drawing == "commit")
+        if drawing == "commit":
+            self.rootDrawn.emit(next(r.id for r in reversed(doc.roots) if r.base_mark_id))

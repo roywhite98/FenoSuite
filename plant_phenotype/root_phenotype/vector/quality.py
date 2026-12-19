@@ -45,8 +45,9 @@ def review_primary_paths(document):
         return
     document.diagnostics = [s for s in document.diagnostics if not s.startswith('主根候选 ')]
     uncertain = set()
+    roots = {r.id: r for r in document.roots}
     for root in document.roots:
-        if document.root_order(root.id) != 0 or not _has_thin_detour(root):
+        if document._root_order(root.id, roots) != 0 or not _has_thin_detour(root):
             continue
         root.quality_flags.append('possible_trunk_detour')
         if root.review_state == 'confirmed':
@@ -55,7 +56,8 @@ def review_primary_paths(document):
         uncertain.add(root.id)
         document.diagnostics.insert(0, f'主根候选 {root.id} 可能绕过了主干断口：粗根之间有长细根绕行，'
                                     '已标为待确认虚线；缺失主干尚未恢复')
-    roots = {r.id: r for r in document.roots}
+    if not uncertain:
+        return
     for root in document.roots:
         current = root
         while current.parent_attachment:

@@ -4,10 +4,24 @@ from typing import Iterable, Optional
 from plant_phenotype.gui.i18n import tr
 
 from PyQt6.QtCore import QSettings
+from PyQt6.QtGui import QImageReader
 from PyQt6.QtWidgets import (
     QWidget, QDialog, QVBoxLayout, QPlainTextEdit,
     QDialogButtonBox, QMessageBox, QFileDialog,
 )
+
+
+def paired_file(source: Path, stem: str) -> str | None:
+    """Match one readable sibling of the same size, in either direction."""
+    size = QImageReader(str(source)).size()
+    if not size.isValid():
+        return None
+    matches = []
+    for ext in (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"):
+        path = source.with_name(stem + ext)
+        if path.is_file() and QImageReader(str(path)).size() == size:
+            matches.append(str(path))
+    return matches[0] if len(matches) == 1 else None
 
 
 def equalize_widths(widgets: Iterable[QWidget]) -> None:
@@ -40,7 +54,6 @@ def match_width(widgets: Iterable[QWidget], reference: QWidget) -> None:
 def show_yaml_editor_dialog(parent: QWidget, path: str | Path) -> None:
     """
     打开 YAML 编辑对话框，支持保存。
-    替换 TrainingTab._preview_yaml 与 SegmentationTab._preview_yaml 中的重复逻辑。
 
     Args:
         parent: 父窗口控件

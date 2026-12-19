@@ -11,19 +11,23 @@ from .models import AnalysisSnapshot, JunctionRegion, Port, RootNode, Segment, V
 
 def skeleton_adjacency(skeleton):
     """8-neighbours, omitting diagonal shortcuts around an orthogonal step."""
-    coordinates = {(int(x), int(y)) for y, x in np.argwhere(skeleton)}
+    # nonzero already yields row-major order. Reuse each point tuple on
+    # both ends of an edge, retaining the original neighbour order.
+    ys, xs = np.nonzero(skeleton)
+    coordinates = {p: p for p in zip(xs.tolist(), ys.tolist())}
     adjacency = {}
-    for x, y in sorted(coordinates, key=lambda p: (p[1], p[0])):
+    for point in coordinates:
+        x, y = point
         neighbours = []
         for dy in (-1, 0, 1):
             for dx in (-1, 0, 1):
-                q = (x + dx, y + dy)
-                if not (dx or dy) or q not in coordinates:
+                q = coordinates.get((x + dx, y + dy))
+                if q is None or q is point:
                     continue
                 if dx and dy and ((x + dx, y) in coordinates or (x, y + dy) in coordinates):
                     continue
                 neighbours.append(q)
-        adjacency[(x, y)] = neighbours
+        adjacency[point] = neighbours
     return adjacency
 
 
@@ -174,6 +178,7 @@ def simplify_nodes(nodes, config):
         if nodes[i].diameter_source != nodes[i-1].diameter_source:
             keep.update((i-1, i))
     coordinates = np.array([(n.x, n.y) for n in nodes], dtype=float)
+    diameters = np.array([n.diameter_px for n in nodes], dtype=float)
     arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(coordinates, axis=0), axis=1))]
     limits = sorted(keep)
     work = list(zip(limits, limits[1:]))
@@ -186,17 +191,20 @@ def simplify_nodes(nodes, config):
         t = np.clip((coordinates[start+1:end]-coordinates[start]) @ v / max(denom, 1e-12), 0, 1)
         deviation = np.linalg.norm(coordinates[start+1:end] - (coordinates[start] + t[:, None] * v), axis=1)
         errors = deviation / config.simplify_tolerance
+        local_length = arc[end] - arc[start]
         d0, d1 = nodes[start].diameter_px, nodes[end].diameter_px
         if d0 is not None and d1 is not None:
-            for offset, i in enumerate(range(start+1, end)):
-                if nodes[i].diameter_px is not None:
-                    fraction = (arc[i]-arc[start]) / max(arc[end]-arc[start], 1e-12)
-                    errors[offset] = max(errors[offset], abs(nodes[i].diameter_px - (d0+(d1-d0)*fraction))/config.diameter_tolerance)
-        local_length = arc[end] - arc[start]
+            fraction = (arc[start+1:end] - arc[start]) / max(local_length, 1e-12)
+            delta = np.abs(diameters[start+1:end] - (d0 + (d1-d0)*fraction))
+            # fmax ignores missing diameters (None converted to NaN).
+            np.fmax(errors, delta / config.diameter_tolerance, out=errors)
         loss = (local_length-math.sqrt(denom)) / max(local_length, 1e-12)
-        if float(errors.max()) > 1 or loss > config.length_error_fraction:
-            offset = int(np.argmax(errors))
-            split = start + 1 + offset if float(errors.max()) > 1 else (start+end)//2
-            keep.add(split)
-            work.extend(((start, split), (split, end)))
+        if errors.max() > 1:
+            split = start + 1 + int(np.argmax(errors))
+        elif loss > config.length_error_fraction:
+            split = (start+end)//2
+        else:
+            continue
+        keep.add(split)
+        work.extend(((start, split), (split, end)))
     return [nodes[i] for i in sorted(keep)]

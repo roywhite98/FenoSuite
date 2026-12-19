@@ -28,6 +28,10 @@ class VectorAnalysisConfig:
     connect_gap_px: float = 20.0
     spur_length_px: float = 5.0
     mm_per_pixel: float | None = None
+    diameter_bins: tuple[float, ...] | None = None
+    # Older crown documents used the raw mask.
+    morph_kernel_size: int = 0
+    morph_open: bool = False
 
     @classmethod
     def from_dict(cls, value=None):
@@ -52,11 +56,22 @@ class VectorAnalysisConfig:
                 raise ValueError(f"{name} 必须为正数")
         if not isinstance(result.min_component_area, int) or result.min_component_area < 0:
             raise ValueError("最小连通域面积必须为非负整数")
+        if type(result.morph_kernel_size) is not int or not 0 <= result.morph_kernel_size <= 15:
+            raise ValueError("形态学核大小必须是 0 到 15 之间的整数")
+        if not isinstance(result.morph_open, bool):
+            raise ValueError("开运算必须为布尔值")
         for name in ('connect_gap_px', 'spur_length_px'):
             if not math.isfinite(getattr(result, name)) or getattr(result, name) < 0:
                 raise ValueError(f"{name} 必须为非负数")
         if result.mm_per_pixel is not None and (not math.isfinite(result.mm_per_pixel) or result.mm_per_pixel <= 0):
             raise ValueError("标定必须为正数")
+        if result.diameter_bins is not None:
+            bins = []
+            for item in result.diameter_bins:
+                if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item) or item <= 0:
+                    raise ValueError("径级断点必须为正数")
+                bins.append(float(item))
+            result.diameter_bins = tuple(sorted(set(bins))) if bins else None
         return result
 
 
@@ -70,6 +85,8 @@ class SourceRef:
     image_hash: str = ''
     mm_per_pixel: float | None = None
     algorithm_version: str = 'vector-beta-1'
+    network_area_px2: float | None = None
+    perimeter_px: float | None = None
 
 
 @dataclass
@@ -100,6 +117,10 @@ class VectorRoot:
     completeness: str = 'complete'
     source_segment_ids: list[str] = field(default_factory=list)
     quality_flags: list[str] = field(default_factory=list)
+
+    @property
+    def is_lateral_fragment(self) -> bool:
+        return self.parent_attachment is None and self.id.startswith("lateral-gap-")
 
 
 @dataclass
@@ -189,6 +210,37 @@ class RootDocument:
     excluded_segment_ids: list[str] = field(default_factory=list)
     selection_points: list[dict] = field(default_factory=list)
 
+    dicot: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_dicot_trace(self):
+        return self.source.algorithm_version in ('dicot-trace-1', 'dicot-laterals-1')
+
+    @property
+    def is_crown_trace(self) -> bool:
+        return self.source.algorithm_version in ('crown-trace-1', 'crown-laterals-1')
+
+    def visible_roots(self):
+        """Keep unassigned crown geometry in the document, outside the overlay."""
+        if not self.is_crown_trace:
+            return self.roots
+        roots = {r.id: r for r in self.roots}
+        return [r for r in self.roots if self._root_order(r.id, roots) is not None]
+
+    def shared_crown_edges(self):
+        """Recheck overlaps after edits, deletion and undo. Return each edge once."""
+        if not self.is_crown_trace:
+            return set()
+        seen, shared = set(), set()
+        for root in self.visible_roots():
+            edges = set()
+            for a, b in zip(root.nodes, root.nodes[1:]):
+                if 'crown_shared' in a.tags and 'crown_shared' in b.tags:
+                    edges.add(tuple(sorted(((a.x, a.y), (b.x, b.y)))))
+            shared.update(seen & edges)
+            seen.update(edges)
+        return shared
+
     @property
     def status(self) -> str:
         if not self.roots and not self.analysis_snapshot.segments:
@@ -207,8 +259,12 @@ class RootDocument:
 
     def root_order(self, root_id: str) -> int | None:
         roots = {r.id: r for r in self.roots}
+        return self._root_order(root_id, roots)
+
+    def _root_order(self, root_id, roots):
         seen = set()
-        depth = 0
+        # Crown Roots numbers each basal axis as order 1. Keep Beta's zero-based convention.
+        depth = 1 if self.is_crown_trace else 0
         current = roots.get(root_id)
         while current is not None:
             if current.id in seen:
@@ -286,6 +342,10 @@ def validate_document(doc: RootDocument) -> None:
     scale = doc.source.mm_per_pixel
     if scale is not None and (not math.isfinite(scale) or scale <= 0):
         raise ValueError('无效标定')
+    for attr in ('network_area_px2', 'perimeter_px'):
+        val = getattr(doc.source, attr, None)
+        if val is not None and (not math.isfinite(val) or val < 0):
+            raise ValueError('无效掩膜几何特征')
     def unique(items, label):
         ids = [x.id for x in items]
         if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
@@ -306,6 +366,36 @@ def validate_document(doc: RootDocument) -> None:
             raise ValueError('无效基部坐标')
         if mark.root_id is not None and mark.root_id not in roots:
             raise ValueError('基部引用的根不存在')
+    if doc.is_dicot_trace:
+        if not isinstance(doc.dicot, dict):
+            raise ValueError("无效双子叶文档")
+        def valid_point(p):
+            return (isinstance(p,(tuple,list)) and len(p)==2 and
+                    all(isinstance(x,(int,float)) and math.isfinite(x) for x in p)
+                    and 0<=p[0]<doc.source.width and 0<=p[1]<doc.source.height)
+        constraints = doc.dicot.get("constraints", {})
+        if not isinstance(constraints,dict) or any(
+                k in constraints and not valid_point(constraints[k]) for k in ("base","tip")):
+            raise ValueError("无效主根约束")
+        for points in (constraints.get("via",[]),doc.dicot.get("alternative",[]),
+                       doc.dicot.get("deleted_tips",[])):
+            if not isinstance(points,list) or not all(map(valid_point,points)):
+                raise ValueError("无效主根路径")
+        fragments = doc.dicot.get("fragments",[])
+        if not isinstance(fragments,list) or any(
+                not isinstance(edge,list) or len(edge)!=2 or not all(map(valid_point,edge))
+                for edge in fragments):
+            raise ValueError("无效游离根段")
+        mask_length = doc.dicot.get("mask_length_px",0)
+        if not isinstance(mask_length,(int,float)) or not math.isfinite(mask_length) or mask_length < 0:
+            raise ValueError("无效掩码骨架长度")
+        axes = [r for r in doc.roots if r.base_mark_id]
+        if len(axes) != 1 or len(doc.base_marks) != 1 or axes[0].direction != 'base_to_tip':
+            raise ValueError("双子叶根系必须有且只有一条从根颈出发的主根。")
+        if axes[0].nodes and (doc.base_marks[0].x,doc.base_marks[0].y) != (axes[0].nodes[0].x,axes[0].nodes[0].y):
+            raise ValueError("根颈标记必须与主根起点重合。")
+        if any(r.parent_attachment and r.parent_attachment.parent_root_id != axes[0].id for r in doc.roots):
+            raise ValueError("一级侧根只能附着到主根。")
     assigned = set()
     def validate_nodes(nodes):
         unique(nodes, '节点')
@@ -341,7 +431,7 @@ def validate_document(doc: RootDocument) -> None:
                 raise ValueError('子根首点必须与附着节点重合')
             if r.base_mark_id is not None:
                 raise ValueError('已附着的子根不能同时是基部主轴')
-        doc.root_order(r.id)
+        doc._root_order(r.id, roots)
     snap = doc.analysis_snapshot
     unique(snap.segments, '根段')
     unique(snap.ports, '端口')

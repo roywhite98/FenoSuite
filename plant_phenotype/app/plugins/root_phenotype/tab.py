@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QComboBox,
     QTabWidget,
+    QInputDialog,
 )
 
 from plant_phenotype.datasets import mask_io
@@ -39,8 +40,13 @@ from plant_phenotype.gui.dataset_panel import DatasetSamplePanel
 from plant_phenotype.gui.workdir_tree import WorkdirTreePanel
 from plant_phenotype.gui.root_canvas import RootCanvas
 from plant_phenotype.gui.root_phenotype_stats_panel import RootPhenotypeStatsPanel
+from ..statistics.sources import publish_phenotype
 from plant_phenotype.gui.utils import equalize_widths
 from plant_phenotype.root_phenotype.facade import get_facade
+from plant_phenotype.root_phenotype.traits import (
+    SCALE_MODES,
+    mm_per_pixel_from_scale,
+)
 
 _DEFAULTS = get_facade().default_params()
 
@@ -131,6 +137,11 @@ class RootPhenotypeTab(QWidget):
 
     MASK_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff")
 
+    def _show_statistics(self, result, mm_per_pixel=None):
+        self._stats_panel.set_result(result, mm_per_pixel=mm_per_pixel)
+        if self._platform_app is not None:
+            publish_phenotype(self._platform_app.statistics, self._current_path, result)
+
     def __init__(self, parent=None, platform_app=None):
         super().__init__(parent)
         self._platform_app = platform_app
@@ -180,6 +191,31 @@ class RootPhenotypeTab(QWidget):
         btn_file.clicked.connect(self._browse_file)
         path_ly.addWidget(btn_file)
         param_layout.addWidget(path_grp)
+
+        scale_grp = QGroupBox("比例尺")
+        scale_ly = QVBoxLayout(scale_grp)
+        scale_ly.setContentsMargins(8, 10, 8, 8)
+        scale_ly.setSpacing(6)
+        self._scale_mode = QComboBox()
+        for label, key in SCALE_MODES:
+            self._scale_mode.addItem(label, key)
+        scale_ly.addWidget(self._scale_mode)
+        self._scale_value = _NoWheelDoubleSpinBox()
+        self._scale_value.setDecimals(6)
+        self._scale_value.setRange(0.0, 100000.0)
+        self._scale_value.setSpecialValueText("未标定 · px")
+        self._scale_value.setValue(0.0)
+        self._scale_value.setToolTip("输入 >0 的比例尺数值以换算物理单位（mm / mm² / mm³ / cm/cm³）；0 表示像素单位")
+        scale_ly.addWidget(self._scale_value)
+        self._apply_scale_btn = QPushButton("应用比例尺")
+        self._apply_scale_btn.clicked.connect(self._on_apply_scale)
+        scale_ly.addWidget(self._apply_scale_btn)
+        self._calibrate_from_line_btn = QPushButton("按测距标定")
+        self._calibrate_from_line_btn.setEnabled(False)
+        self._calibrate_from_line_btn.setToolTip("根据画布上测距直线的实际长度自动换算比例尺")
+        self._calibrate_from_line_btn.clicked.connect(self._on_calibrate_from_measure_line)
+        scale_ly.addWidget(self._calibrate_from_line_btn)
+        param_layout.addWidget(scale_grp)
 
         disp_grp = QGroupBox("显示")
         disp_ly = QVBoxLayout(disp_grp)
@@ -388,6 +424,7 @@ class RootPhenotypeTab(QWidget):
         self.canvas.set_display_options(self._get_display_options())
         self.canvas.prevImageRequested.connect(self._go_prev_image)
         self.canvas.nextImageRequested.connect(self._go_next_image)
+        self.canvas.measureLineFinished.connect(self._on_measure_line_finished)
 
         self._shortcut_stroke_confirm = QShortcut(QKeySequence("Ctrl+F"), self)
         self._shortcut_stroke_confirm.setContext(Qt.ShortcutContext.WindowShortcut)
@@ -405,6 +442,7 @@ class RootPhenotypeTab(QWidget):
             file_extensions=self.MASK_EXTENSIONS,
             settings_key="root_phenotype_last_work_directory",
         )
+        self._workdir_panel.setMaximumWidth(280)
         self._workdir_panel.fileSelected.connect(self._on_workdir_file_selected)
         self._side_tabs = QTabWidget()
         self._dataset_panel: DatasetSamplePanel | None = None
@@ -423,13 +461,15 @@ class RootPhenotypeTab(QWidget):
             self._dataset_panel.sampleSelected.connect(self._on_dataset_sample_selected)
             self._dataset_panel.displayModeChanged.connect(lambda _mode: self._update_preview())
             ds_layout.addWidget(self._dataset_panel, 1)
-            class_row = QHBoxLayout()
+            class_field = QWidget()
+            class_row = QHBoxLayout(class_field)
             class_row.setContentsMargins(8, 0, 8, 8)
             class_row.addWidget(QLabel("分析类别:"))
             self._class_combo.setToolTip("多类别/实例数据集只取该类别的像素做根系分析")
             self._class_combo.currentIndexChanged.connect(self._on_class_combo_changed)
             class_row.addWidget(self._class_combo, 1)
-            ds_layout.addLayout(class_row)
+            ds_layout.addWidget(class_field)
+            class_field.hide()  # 类别选择暂未开放，保留加载样本时的默认类别逻辑。
             self._side_tabs.addTab(ds_wrap, "数据集")
         self._side_tabs.addTab(self._workdir_panel, "文件夹")
 
@@ -472,7 +512,12 @@ class RootPhenotypeTab(QWidget):
         )
         self._correct_main_btn.clicked.connect(self._on_start_main_root_correction)
         top_layout.addWidget(self._correct_main_btn)
-        equalize_widths([btn_pick, self._preprocess_btn, self._undo_btn, self._correct_main_btn])
+        self._measure_btn = QPushButton("直线测距")
+        self._measure_btn.setCheckable(True)
+        self._measure_btn.setToolTip("在画布上按住左键拖拽画直线测距（右键或 Esc 清除）")
+        self._measure_btn.toggled.connect(self._on_measure_mode_toggled)
+        top_layout.addWidget(self._measure_btn)
+        equalize_widths([btn_pick, self._preprocess_btn, self._undo_btn, self._correct_main_btn, self._measure_btn])
 
         sep1 = QFrame()
         sep1.setFrameShape(QFrame.Shape.VLine)
@@ -577,7 +622,65 @@ class RootPhenotypeTab(QWidget):
             "primary_diameter_ratio_min": self._primary_diam_ratio.value(),
             "primary_diameter_floor": self._primary_diam_floor.value(),
             "primary_normalize_score": True,
+            "mm_per_pixel": self._current_mm_per_pixel(),
         }
+
+    def _current_mm_per_pixel(self) -> float | None:
+        return mm_per_pixel_from_scale(self._scale_value.value(), self._scale_mode.currentData())
+
+    def _on_apply_scale(self) -> None:
+        mm_per_px = self._current_mm_per_pixel()
+        self.canvas.set_measure_scale(mm_per_px)
+        if self._current_result is not None and getattr(self._current_result, "skeleton", None) is not None:
+            get_facade().recompute_global_traits(
+                self._current_result,
+                mm_per_pixel=mm_per_px,
+            )
+            self._show_statistics(self._current_result, mm_per_pixel=mm_per_px)
+            gt = getattr(self._current_result, "global_traits", None) or {}
+            if mm_per_px is not None:
+                trl = gt.get("total_root_length_mm") or 0.0
+                set_text(self._status_label, "已应用比例尺 · 总根长 {:.2f} mm", trl)
+            else:
+                trl = gt.get("total_root_length_px") or 0.0
+                set_text(self._status_label, "已应用比例尺 · 总根长 {:.2f} px", trl)
+
+    def _on_measure_mode_toggled(self, checked: bool) -> None:
+        if checked:
+            self._main_root_correction_mode = False
+            self.canvas.set_measure_scale(self._current_mm_per_pixel())
+            self.canvas.set_measure_mode(True)
+            set_text(self._status_label, "直线测距：在画布上拖拽画直线")
+        else:
+            self.canvas.set_measure_mode(False)
+
+    def _on_measure_line_finished(self, _x0: float, _y0: float, _x1: float, _y1: float, dist_px: float) -> None:
+        self._calibrate_from_line_btn.setEnabled(dist_px > 0)
+        mm_per_px = self._current_mm_per_pixel()
+        if mm_per_px is not None:
+            set_text(self._status_label, "测距: {:.2f} px · {:.2f} mm", dist_px, dist_px * mm_per_px)
+        else:
+            set_text(self._status_label, "测距: {:.2f} px", dist_px)
+
+    def _on_calibrate_from_measure_line(self) -> None:
+        dist_px = self.canvas.measure_line_px()
+        if not dist_px or dist_px <= 0:
+            return
+        actual_mm, ok = QInputDialog.getDouble(
+            self,
+            tr("按测距标定"),
+            tr("该直线的实际长度 (mm):"),
+            10.0,
+            0.0001,
+            100000.0,
+            4,
+        )
+        if not ok or actual_mm <= 0:
+            return
+        mm_per_px = actual_mm / dist_px
+        self._scale_mode.setCurrentIndex(self._scale_mode.findData("mm_per_px"))
+        self._scale_value.setValue(mm_per_px)
+        self._on_apply_scale()
 
     def _get_display_options(self) -> dict:
         return {
@@ -639,7 +742,7 @@ class RootPhenotypeTab(QWidget):
 
     def _on_dataset_sample_selected(self, dataset_id: str, sample_id: str) -> None:
         try:
-            ds = self._platform_app.datasets.store.load(dataset_id)
+            ds = self._platform_app.datasets.store.snapshot(dataset_id)
             sample = ds.sample(sample_id)
             if sample is None:
                 return
@@ -769,6 +872,8 @@ class RootPhenotypeTab(QWidget):
         self._result_before_correction = None
         self.canvas.set_result(None)
         self.canvas.set_seed_markers([])
+        self.canvas.clear_measure_line()
+        self._calibrate_from_line_btn.setEnabled(False)
         self._stats_panel.set_result(None)
         self._update_preview()
         set_text(self._status_label, "待预处理")
@@ -902,7 +1007,7 @@ class RootPhenotypeTab(QWidget):
         self.canvas.set_display_options(self._get_display_options())
         self.canvas.set_result(res)
         self.canvas.set_seed_markers(list(self._selected_seeds))
-        self._stats_panel.set_result(res)
+        self._show_statistics(res, mm_per_pixel=getattr(res, "mm_per_pixel", self._current_mm_per_pixel()))
         err_msg = (res.error if isinstance(getattr(res, "error", None), str) else None) or ""
         if err_msg:
             set_text(self._status_label, "分析出错: {}", err_msg[:80])
@@ -923,7 +1028,14 @@ class RootPhenotypeTab(QWidget):
                         main_root_length = float(val)
                     except (TypeError, ValueError):
                         pass
-            set_text(self._status_label, "根系 {} 条 · 主根长度 {:.2f} px", root_count, main_root_length)
+            mm_per_px = getattr(res, "mm_per_pixel", None)
+            gt = getattr(res, "global_traits", None) or {}
+            if mm_per_px is not None and mm_per_px > 0:
+                trl = float(gt.get("total_root_length_mm") or 0.0)
+                set_text(self._status_label, "根系 {} 条 · 总根长 {:.2f} mm", root_count, trl)
+            else:
+                trl = float(gt.get("total_root_length_px") or main_root_length)
+                set_text(self._status_label, "根系 {} 条 · 总根长 {:.2f} px", root_count, trl)
             self._export_csv_btn.setEnabled(True)
             self._export_xlsx_btn.setEnabled(True)
             self._export_fig_btn.setEnabled(True)
@@ -949,6 +1061,8 @@ class RootPhenotypeTab(QWidget):
         if self._current_result is None or getattr(self._current_result, "G", None) is None:
             QMessageBox.information(self, tr("校正主根"), tr("请先完成根系分析。"))
             return
+        if self._measure_btn.isChecked():
+            self._measure_btn.setChecked(False)
         self._main_root_correction_mode = True
         self.canvas.set_stroke_mode(True)
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -969,7 +1083,7 @@ class RootPhenotypeTab(QWidget):
             self._last_corrected_stroke = None
             self.canvas.set_result(self._current_result)
             self.canvas.set_seed_markers(list(self._selected_seeds))
-            self._stats_panel.set_result(self._current_result)
+            self._show_statistics(self._current_result)
             self._main_root_correction_mode = False
             set_text(self._status_label, "已撤销上次主根校正")
             return
@@ -1003,7 +1117,7 @@ class RootPhenotypeTab(QWidget):
             self._last_corrected_stroke = list(points)
             self.canvas.set_result(new_result)
             self.canvas.set_seed_markers(list(self._selected_seeds))
-            self._stats_panel.set_result(new_result)
+            self._show_statistics(new_result)
             set_text(self._status_label, "主根已更新")
         else:
             self._result_before_correction = None
@@ -1025,7 +1139,7 @@ class RootPhenotypeTab(QWidget):
                 )
                 self._current_result = partial
                 self.canvas.set_result(partial)
-                self._stats_panel.set_result(partial)
+                self._show_statistics(partial)
             self._export_csv_btn.setEnabled(False)
             self._export_xlsx_btn.setEnabled(False)
             self._export_fig_btn.setEnabled(False)
@@ -1043,8 +1157,12 @@ class RootPhenotypeTab(QWidget):
             return
         QSettings().setValue("last_dir/root_export", str(Path(path).parent))
         try:
+            gdf = getattr(self._current_result, "global_traits_df", None)
             sdf = getattr(self._current_result, "summary_df", None)
-            if sdf is not None and not sdf.empty:
+            if gdf is not None and not gdf.empty:
+                gdf.to_csv(path, index=False, encoding="utf-8-sig")
+                QMessageBox.information(self, tr("导出"), tr("已保存: {}", path))
+            elif sdf is not None and not sdf.empty:
                 sdf.to_csv(path, index=False, encoding="utf-8-sig")
                 QMessageBox.information(self, tr("导出"), tr("已保存: {}", path))
             else:
@@ -1063,9 +1181,15 @@ class RootPhenotypeTab(QWidget):
         QSettings().setValue("last_dir/root_export", str(Path(path).parent))
         try:
             import pandas as pd
+            gdf = getattr(self._current_result, "global_traits_df", None)
+            hdf = getattr(self._current_result, "diameter_histogram_df", None)
             sdf = getattr(self._current_result, "summary_df", None)
             ddf = getattr(self._current_result, "detail_df", None)
             with pd.ExcelWriter(path, engine="openpyxl") as writer:
+                if gdf is not None and not gdf.empty:
+                    gdf.to_excel(writer, sheet_name="整体表型", index=False)
+                if hdf is not None and not hdf.empty:
+                    hdf.to_excel(writer, sheet_name="径级分布", index=False)
                 if sdf is not None and not sdf.empty:
                     sdf.to_excel(writer, sheet_name="汇总", index=False)
                 if ddf is not None and not ddf.empty:
@@ -1117,6 +1241,8 @@ class RootPhenotypeTab(QWidget):
         self._primary_max_level.setValue(_DEFAULTS["primary_max_level"])
         self._primary_diam_ratio.setValue(_DEFAULTS["primary_diameter_ratio_min"])
         self._primary_diam_floor.setValue(_DEFAULTS["primary_diameter_floor"])
+        self._scale_mode.setCurrentIndex(0)
+        self._scale_value.setValue(0.0)
         QMessageBox.information(self, tr("恢复默认"), tr("已恢复 config/root_phenotype 默认值。"))
 
     def wait_workers(self) -> None:

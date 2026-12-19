@@ -4,6 +4,7 @@ opencv-python>=4.5.0
 Pillow>=9.0.0
 albumentations
 scipy
+scikit-image
 
 # 模型与训练（DINOv3 另装 transformers）
 torch>=2.0.0

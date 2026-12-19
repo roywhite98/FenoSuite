@@ -38,14 +38,13 @@ def _ray_hit_foreground(
     max_search: int,
 ) -> Tuple[bool, int, int]:
     h, w = mask.shape
-    fg = (np.asarray(mask) > 0)
     in_gap = False
     for t in range(1, max_search + 1):
         r = int(round(pr + t * dr))
         c = int(round(pc + t * dc))
         if r < 0 or r >= h or c < 0 or c >= w:
             break
-        if fg[r, c]:
+        if mask[r, c] > 0:
             if in_gap:
                 return True, r, c
         else:
@@ -80,9 +79,7 @@ def connect_broken_roots(
 
     did_any_connection = False
     for _ in range(max_iter):
-        num_labels, comp_id, _, _ = cv2.connectedComponentsWithStats(
-            (work_mask > 0).astype(np.uint8), connectivity=8
-        )
+        num_labels, comp_id = cv2.connectedComponents(work_mask, connectivity=8)
         num_components = num_labels - 1
         if num_components <= 1:
             break
@@ -153,10 +150,6 @@ def connect_broken_roots(
         skel = skeleton.skeletonize_mask(work_mask)
 
     if not did_any_connection:
-        if mask.dtype != np.uint8:
-            out_mask = (np.asarray(mask) > 0).astype(np.uint8) * 255
-        else:
-            out_mask = np.array(mask, copy=True)
-        return out_mask, np.array(skel, copy=True)
+        return work_mask, np.array(skel, copy=True)
 
     return work_mask, skel

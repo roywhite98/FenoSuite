@@ -4,40 +4,37 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor
+from PyQt6.QtCore import QModelIndex, QSignalBlocker, QTimer, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QComboBox,
     QHBoxLayout,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from .i18n import set_text, tr
-from plant_phenotype.datasets.schema import STATUS_LABELS, TASK_TYPE_LABELS, Sample, split_label
+from .names import DatasetComboBox
+from .sample_model import SampleTableView
+from plant_phenotype.datasets.schema import TASK_TYPE_LABELS, Sample
 from plant_phenotype.datasets.store import Dataset
 
-STATUS_COLORS = {
-    "unlabeled": QColor(140, 140, 140),
-    "annotated": QColor(30, 140, 60),
-    "predicted": QColor(200, 120, 0),
-}
 _FILTERS = (("all", "全部"), ("annotated", "已标注"), ("unlabeled", "未标注"), ("predicted", "预测/候选"))
+_SORTS = (("default", "默认顺序"), ("uncertainty", "不确定性优先"))
 
 
 class DatasetSamplePanel(QWidget):
     sampleSelected = pyqtSignal(str, str)  # dataset_id, sample_id
+    dataRefreshed = pyqtSignal()
     displayModeChanged = pyqtSignal(str)  # "image" 或 "mask"
 
     def __init__(self, service, parent=None, sample_filter: Optional[Callable[[Sample], bool]] = None,
                  empty_hint: str = "", default_display: str = "image", *,
-                 show_dataset_info: bool = True) -> None:
+                 show_dataset_info: bool = False, show_tooltips: bool = True) -> None:
         super().__init__(parent)
         self._service = service
         self._sample_filter = sample_filter
@@ -54,9 +51,10 @@ class DatasetSamplePanel(QWidget):
         layout.setSpacing(6)
 
         layout.addWidget(QLabel("当前数据集:"))
-        self._combo = QComboBox()
+        self._combo = DatasetComboBox()
         self._combo.setProperty("dataItems", True)
-        self._combo.setToolTip("所有页面共享当前数据集")
+        if show_tooltips:
+            self._combo.setToolTip("所有页面共享当前数据集")
         self._combo.currentIndexChanged.connect(self._on_combo_changed)
         layout.addWidget(self._combo)
 
@@ -68,10 +66,19 @@ class DatasetSamplePanel(QWidget):
         row = QHBoxLayout()
         row.addWidget(QLabel("筛选:"))
         self._filter = QComboBox()
+        self._filter.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         for key, label in _FILTERS:
             self._filter.addItem(label, key)
         self._filter.currentIndexChanged.connect(self._fill_samples)
         row.addWidget(self._filter, 1)
+        self._sort = QComboBox()
+        self._sort.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        for key, label in _SORTS:
+            self._sort.addItem(label, key)
+        if show_tooltips:
+            self._sort.setToolTip("按模型预测不确定性降序排列，优先审核最难样本")
+        self._sort.currentIndexChanged.connect(self._fill_samples)
+        row.addWidget(self._sort, 1)
         layout.addLayout(row)
 
         view_row = QHBoxLayout()
@@ -82,7 +89,8 @@ class DatasetSamplePanel(QWidget):
         self._mask_btn = QPushButton("掩码")
         for key, button in (("image", self._image_btn), ("mask", self._mask_btn)):
             button.setCheckable(True)
-            button.setToolTip("切换当前样本在画布上显示原图或对应掩码")
+            if show_tooltips:
+                button.setToolTip("切换当前样本在画布上显示原图或对应掩码")
             self._view_group.addButton(button)
             button.clicked.connect(lambda _checked=False, mode=key: self.set_display_mode(mode))
             view_row.addWidget(button)
@@ -90,8 +98,8 @@ class DatasetSamplePanel(QWidget):
         self._mask_btn.setChecked(self._display_mode == "mask")
         layout.addLayout(view_row)
 
-        self._list = QListWidget()
-        self._list.currentItemChanged.connect(self._on_item_changed)
+        self._list = SampleTableView(compact=True, show_tooltips=show_tooltips)
+        self._list.selectionModel().currentChanged.connect(self._on_item_changed)
         layout.addWidget(self._list, 1)
 
         service.on_current_changed(self._on_service_current)
@@ -136,30 +144,31 @@ class DatasetSamplePanel(QWidget):
             if self._show_dataset_info:
                 self._update_info()
         self._fill_samples()
+        self.dataRefreshed.emit()
 
     def select_sample(self, sample_id: str, emit: bool = True) -> bool:
-        for i in range(self._list.count()):
-            item = self._list.item(i)
-            if item.data(Qt.ItemDataRole.UserRole) == sample_id:
-                self._list.blockSignals(not emit)
-                self._list.setCurrentItem(item)
-                self._list.blockSignals(False)
-                self._selected_id = sample_id
-                return True
-        return False
-
-    def select_relative(self, delta: int) -> bool:
-        row = self._list.currentRow() + delta
-        if self._list.count() == 0 or row < 0 or row >= self._list.count():
+        row = self._list.model().row_for(sample_id)
+        if row is None:
             return False
-        self._list.setCurrentRow(row)
+        self._selected_id = sample_id
+        if emit:
+            self._list.setCurrentRow(row)
+        else:
+            with QSignalBlocker(self):
+                self._list.setCurrentRow(row)
         return True
 
+    def relative_sample_id(self, delta: int) -> str | None:
+        """Look up a neighbour in the currently filtered and sorted sample order."""
+        sample = self._list.model().sample_at(self._list.currentRow() + delta)
+        return sample.id if sample is not None else None
+
+    def select_relative(self, delta: int) -> bool:
+        sample_id = self.relative_sample_id(delta)
+        return sample_id is not None and self.select_sample(sample_id)
+
     def clear_selection(self) -> None:
-        self._list.blockSignals(True)
-        self._list.setCurrentItem(None)
-        self._list.clearSelection()
-        self._list.blockSignals(False)
+        self._list.selectionModel().clear()
         self._selected_id = None
 
     # ---------- 内部 ----------
@@ -170,18 +179,7 @@ class DatasetSamplePanel(QWidget):
             return
         if self._show_dataset_info:
             self._update_info()
-        samples = {s.id: s for s in self._dataset.samples}
-        for row in range(self._list.count()):
-            item = self._list.item(row)
-            sample_id = item.data(Qt.ItemDataRole.UserRole)
-            if sample_id in samples:
-                item.setToolTip(self._sample_tip(samples[sample_id]))
-            elif not sample_id and self._empty_hint:
-                item.setText(tr(self._empty_hint))
-
-    @staticmethod
-    def _sample_tip(s: Sample) -> str:
-        return f"{s.id} · {tr(STATUS_LABELS.get(s.status, s.status))} · {tr(split_label(s.split))}"
+        self._list.model().retranslate()
 
     def _update_info(self) -> None:
         ds = self._dataset
@@ -193,36 +191,15 @@ class DatasetSamplePanel(QWidget):
                   s.n_samples, s.n_annotated, s.n_predicted)
         if s.has_splits:
             text += "\n" + s.split_text(tr)
-        reason = ds.protection_reason()
-        if reason:
-            text += tr("\n⚠ 只读：") + reason
+        if ds.meta.task_type == "instance":
+            text += "\n" + tr("实例分割标注仅供预览。")
         self._info.setText(text)
 
     def _fill_samples(self) -> None:
-        self._list.blockSignals(True)
-        self._list.clear()
-        ds = self._dataset
-        key = self._filter.currentData()
-        if ds is not None:
-            for s in ds.samples:
-                if self._sample_filter and not self._sample_filter(s):
-                    continue
-                if key == "annotated" and not (s.has_annotation and s.status == "annotated"):
-                    continue
-                if key == "unlabeled" and s.has_annotation:
-                    continue
-                if key == "predicted" and s.status != "predicted":
-                    continue
-                item = QListWidgetItem(f"● {s.image_name}")
-                item.setData(Qt.ItemDataRole.UserRole, s.id)
-                item.setForeground(STATUS_COLORS.get(s.status, QColor(0, 0, 0)))
-                item.setToolTip(self._sample_tip(s))
-                self._list.addItem(item)
-        if ds is not None and self._list.count() == 0 and self._empty_hint:
-            hint = QListWidgetItem(tr(self._empty_hint))
-            hint.setFlags(Qt.ItemFlag.NoItemFlags)
-            self._list.addItem(hint)
-        self._list.blockSignals(False)
+        self._list.model().refresh(
+            self._dataset, self._filter.currentData(), predicate=self._sample_filter,
+            uncertainty_first=self._sort.currentData() == "uncertainty", empty_hint=self._empty_hint,
+        )
         if self._selected_id:
             self.select_sample(self._selected_id, emit=False)
 
@@ -234,8 +211,8 @@ class DatasetSamplePanel(QWidget):
             QMessageBox.warning(self, tr("数据集"), str(e))
             self.refresh()
 
-    def _on_item_changed(self, item: QListWidgetItem | None, _prev) -> None:
-        if item is None or self._dataset is None:
+    def _on_item_changed(self, item: QModelIndex, _prev) -> None:
+        if not item.isValid() or self._dataset is None:
             return
         sid = item.data(Qt.ItemDataRole.UserRole)
         if not sid:
@@ -273,3 +250,4 @@ class DatasetSamplePanel(QWidget):
             self._combo.addItem(s.name, s.id)
         self._combo.setCurrentIndex(max(0, self._combo.findData(current) if current else 0))
         self._combo.blockSignals(False)
+        self._combo.updateGeometry()
